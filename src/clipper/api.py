@@ -1,0 +1,289 @@
+"""HTTP API (loopback only). The OpenAPI document at /openapi.json is the contract for the UI."""
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import zipfile
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from . import config, db, ingest, llm, media, pipeline, render
+
+UI_DIST = config.ROOT / "ui" / "dist"
+LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init()
+    pipeline.recover()
+    yield
+
+
+app = FastAPI(title="Clipper", version="0.1.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0] if not (request.headers.get("host") or "").startswith("[") else "[::1]"
+    if host not in LOCAL_HOSTS:  # blocks DNS-rebinding style access
+        return JSONResponse({"detail": "Local access only"}, status_code=403)
+    origin = request.headers.get("origin")
+    if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
+        o = re.sub(r"^https?://", "", origin).rsplit(":", 1)[0]
+        if o not in LOCAL_HOSTS:
+            return JSONResponse({"detail": "Cross-origin write blocked"}, status_code=403)
+    return await call_next(request)
+
+
+# ---------- models
+class NewProject(BaseModel):
+    source: str = Field(min_length=3, description="YouTube URL or absolute path to a local video")
+    attested: bool = Field(description="User confirms they own the video or have permission to use it")
+
+
+class CandidatePatch(BaseModel):
+    start_s: float | None = None
+    end_s: float | None = None
+    title: str | None = None
+    shorts_description: str | None = None
+    reels_caption: str | None = None
+    hashtags: list[str] | None = None
+    thumb_text: str | None = None
+    hook: str | None = None
+    state: str | None = Field(default=None, pattern="^(proposed|accepted|rejected)$")
+
+
+class RenderRequest(BaseModel):
+    style: str = Field(default="pop", pattern="^(pop|clean|boxed)$")
+    captions: bool = True
+
+
+class RetryRequest(BaseModel):
+    from_stage: str | None = Field(default=None, pattern="^(ingest|audio|asr|highlights)$")
+
+
+class ExportRequest(BaseModel):
+    candidate_ids: list[str] | None = None
+
+
+# ---------- helpers
+def _project_or_404(pid: str) -> dict:
+    p = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+    if not p:
+        raise HTTPException(404, "Project not found")
+    return p
+
+
+def _cand_view(c: dict) -> dict:
+    c = dict(c)
+    c["hashtags"] = json.loads(c["hashtags"] or "[]")
+    c["scores"] = json.loads(c["scores"] or "{}")
+    r = db.query("SELECT id,status,error,path,start_s,end_s,created_at FROM renders WHERE candidate_id=? ORDER BY created_at DESC, rowid DESC", (c["id"],))
+    c["renders"] = r
+    c["latest_render"] = r[0] if r else None
+    return c
+
+
+def _project_view(p: dict, detail: bool = False) -> dict:
+    p = dict(p)
+    p["error"] = json.loads(p["error"]) if p.get("error") else None
+    if detail:
+        p["candidates"] = [_cand_view(c) for c in db.query("SELECT * FROM candidates WHERE project_id=? ORDER BY rank", (p["id"],))]
+        p["events"] = db.query("SELECT ts,level,message FROM events WHERE project_id=? ORDER BY id DESC LIMIT 60", (p["id"],))[::-1]
+    return p
+
+
+# ---------- routes
+@app.get("/api/health")
+def health():
+    s = config.get_settings()
+    try:
+        enc = render.pick_encoder()
+        ff = True
+    except media.MediaError:
+        enc, ff = None, False
+    return {"ffmpeg": ff, "encoder": enc, "llm": llm.health(s), "settings": s, "free_gb": round(shutil.disk_usage(config.DATA if config.DATA.exists() else config.ROOT).free / 1e9, 1)}
+
+
+@app.get("/api/settings")
+def get_settings():
+    return config.get_settings()
+
+
+@app.put("/api/settings")
+def put_settings(patch: dict):
+    allowed = set(config.DEFAULTS)
+    if not set(patch) <= allowed:
+        raise HTTPException(400, f"Unknown settings sections: {sorted(set(patch) - allowed)}")
+    return config.update_settings(patch)
+
+
+class ApiKey(BaseModel):
+    key: str
+
+
+@app.get("/api/settings/api-key")
+def key_status():
+    return {"stored": bool(config.get_api_key())}
+
+
+@app.put("/api/settings/api-key")
+def put_key(body: ApiKey):
+    config.set_api_key(body.key)
+    return {"stored": True}
+
+
+@app.post("/api/projects", status_code=201)
+def create_project(body: NewProject):
+    if not body.attested:
+        raise HTTPException(400, "Confirm you own this video or have permission to use it.")
+    src = body.source.strip().strip('"')
+    try:
+        if ingest.is_url(src):
+            pid = db.create_project(url=src, path=None, attested=True)
+        else:
+            path = ingest.validate_local(src)
+            pid = db.create_project(url=None, path=str(path.resolve()), attested=True, title=path.stem)
+    except media.MediaError as e:
+        raise HTTPException(400, str(e)) from e
+    pipeline.enqueue(pid)
+    return _project_view(_project_or_404(pid))
+
+
+@app.get("/api/projects")
+def list_projects():
+    return [_project_view(p) for p in db.query("SELECT * FROM projects ORDER BY created_at DESC")]
+
+
+@app.get("/api/projects/{pid}")
+def get_project(pid: str):
+    return _project_view(_project_or_404(pid), detail=True)
+
+
+@app.post("/api/projects/{pid}/retry")
+def retry(pid: str, body: RetryRequest | None = None):
+    p = _project_or_404(pid)
+    if p["status"] in ("running", "queued"):
+        raise HTTPException(409, "Already running")
+    pipeline.enqueue(pid, body.from_stage if body else None)
+    return {"queued": True}
+
+
+@app.post("/api/projects/{pid}/cancel")
+def cancel(pid: str):
+    _project_or_404(pid)
+    pipeline.request_cancel(pid)
+    return {"cancelling": True}
+
+
+@app.delete("/api/projects/{pid}", status_code=204)
+def delete(pid: str):
+    p = _project_or_404(pid)
+    if p["status"] in ("running",):
+        raise HTTPException(409, "Cancel the running job first")
+    pipeline.delete_project(pid)
+
+
+@app.get("/api/projects/{pid}/transcript")
+def get_transcript(pid: str):
+    _project_or_404(pid)
+    f = config.project_dir(pid) / "sentences.json"
+    if not f.exists():
+        raise HTTPException(404, "Transcript not ready")
+    return json.loads(f.read_text(encoding="utf-8"))
+
+
+@app.get("/api/projects/{pid}/source")
+def get_source(pid: str):
+    p = _project_or_404(pid)
+    if not p["path"] or not Path(p["path"]).is_file():
+        raise HTTPException(404, "Source video not available")
+    return FileResponse(p["path"], media_type="video/mp4")
+
+
+@app.patch("/api/candidates/{cid}")
+def patch_candidate(cid: str, body: CandidatePatch):
+    c = db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    p = _project_or_404(c["project_id"])
+    fields = body.model_dump(exclude_none=True)
+    s, e = fields.get("start_s", c["start_s"]), fields.get("end_s", c["end_s"])
+    if s < 0 or (p["duration_s"] and e > p["duration_s"] + 0.01) or e - s < 3 or e - s > 180:
+        raise HTTPException(400, "Clip must be between 3 and 180 seconds and inside the video.")
+    if "hashtags" in fields:
+        fields["hashtags"] = json.dumps(fields["hashtags"], ensure_ascii=False)
+    db.update("candidates", cid, **fields)
+    return _cand_view(db.one("SELECT * FROM candidates WHERE id=?", (cid,)))
+
+
+@app.post("/api/candidates/{cid}/render", status_code=202)
+def render_candidate(cid: str, body: RenderRequest | None = None):
+    c = db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    body = body or RenderRequest()
+    rid = pipeline.new_render(cid, options=body.model_dump())
+    return {"render_id": rid}
+
+
+@app.get("/api/renders/{rid}")
+def get_render(rid: str):
+    r = db.one("SELECT * FROM renders WHERE id=?", (rid,))
+    if not r:
+        raise HTTPException(404, "Render not found")
+    return r
+
+
+@app.get("/api/renders/{rid}/file")
+def render_file(rid: str, download: bool = False):
+    r = db.one("SELECT * FROM renders WHERE id=?", (rid,))
+    if not r or r["status"] != "done" or not r["path"] or not Path(r["path"]).is_file():
+        raise HTTPException(404, "Render not available")
+    return FileResponse(r["path"], media_type="video/mp4", filename=Path(r["path"]).name if download else None)
+
+
+def _safe(name: str) -> str:
+    return re.sub(r"[^\w\- ]+", "", name, flags=re.U).strip().replace(" ", "_")[:60] or "clip"
+
+
+@app.post("/api/projects/{pid}/export")
+def export(pid: str, body: ExportRequest | None = None):
+    """ZIP of the newest finished render of each (selected) candidate, plus a copy file per clip."""
+    _project_or_404(pid)
+    want = set(body.candidate_ids) if body and body.candidate_ids else None
+    out = config.project_dir(pid) / "exports"
+    out.mkdir(exist_ok=True)
+    zpath = out / f"clips_{db.now().replace(':', '').replace('-', '')}.zip"
+    n = 0
+    with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
+        for c in db.query("SELECT * FROM candidates WHERE project_id=? ORDER BY rank", (pid,)):
+            if want is not None and c["id"] not in want:
+                continue
+            r = db.one("SELECT * FROM renders WHERE candidate_id=? AND status='done' ORDER BY created_at DESC, rowid DESC", (c["id"],))
+            if not r or not Path(r["path"]).is_file():
+                continue
+            n += 1
+            base = f"{n:02d}_{_safe(c['title'] or 'clip')}"
+            z.write(r["path"], f"{base}.mp4")
+            tags = " ".join(json.loads(c["hashtags"] or "[]"))
+            z.writestr(
+                f"{base}.txt",
+                f"TITLE\n{c['title']}\n\nYOUTUBE SHORTS DESCRIPTION\n{c['shorts_description'] or ''}\n\n"
+                f"INSTAGRAM REEL CAPTION\n{c['reels_caption'] or ''}\n\nHASHTAGS\n{tags}\n\nTHUMBNAIL TEXT\n{c['thumb_text'] or ''}\n\nHOOK\n{c['hook'] or ''}\n",
+            )
+    if n == 0:
+        zpath.unlink(missing_ok=True)
+        raise HTTPException(409, "No finished renders to export. Render a clip first.")
+    return FileResponse(zpath, media_type="application/zip", filename=zpath.name)
+
+
+if UI_DIST.is_dir():
+    app.mount("/", StaticFiles(directory=UI_DIST, html=True), name="ui")
