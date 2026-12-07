@@ -34,6 +34,6 @@ Headless: `uv run clipper run <url-or-path> --i-own-this --render 3`
 - Failures show in the project page with a reason; full tracebacks are in `data/logs/pipeline.log`.
 - "Model server offline": start Ollama. "Model not installed": `ollama pull <name>`.
 - Port 8765 busy: an old copy is still running. Stop it in Task Manager (process `clipper.exe`) and start again.
-- Tests: `uv run pytest` and `uv run ruff check src tests`.
+- Tests: `uv run pytest` and `uv run ruff check src tests`. CI runs both plus the UI lint and build.
 
 Data (projects, database, settings, logs, downloads): `data/`.

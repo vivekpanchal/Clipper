@@ -14,7 +14,8 @@ function validate(s: Settings): string | null {
 
 export default function SettingsDialog({ health, onClose }: { health: Health; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
-  const initial = useRef<string>(JSON.stringify(health.settings))
+  // A snapshot of the opening settings, taken once: state (not a ref), since `dirty` reads it during render.
+  const [initial] = useState<string>(() => JSON.stringify(health.settings))
   const [s, setS] = useState<Settings>(structuredClone(health.settings))
   const [apiKey, setApiKey] = useState('')
   const [keyStored, setKeyStored] = useState(false)
@@ -29,7 +30,7 @@ export default function SettingsDialog({ health, onClose }: { health: Health; on
   useEffect(() => { api.keyStored().then((r) => setKeyStored(r.stored)).catch(() => {}) }, [])
 
   const problem = validate(s)
-  const dirty = JSON.stringify(s) !== initial.current || apiKey.trim() !== ''
+  const dirty = JSON.stringify(s) !== initial || apiKey.trim() !== ''
   const cloud = s.llm.provider !== 'ollama'
   const installed = health.llm.models
   const modelMissing = health.llm.ok && !cloud && !installed.includes(s.llm.model)

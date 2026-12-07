@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, type Candidate, type Health, type Project } from './api'
 import CopyButton from './CopyButton'
+import Dashboard from './Dashboard'
+import { fmt, isActive, STAGE_LABEL } from './format'
 import SettingsDialog from './SettingsDialog'
 
 const STEPS = [
@@ -9,13 +11,7 @@ const STEPS = [
   { key: 'asr', label: 'Transcribe' },
   { key: 'highlights', label: 'Highlights' },
 ] as const
-const STAGE_LABEL: Record<string, string> = {
-  queued: 'Queued', preflight: 'Checking setup', ingest: 'Downloading video', audio: 'Extracting audio',
-  asr: 'Transcribing speech', highlights: 'Finding highlights', done: 'Ready', cancelled: 'Cancelled', interrupted: 'Interrupted',
-}
 const RUBRIC_LABEL: Record<string, string> = { hook: 'Hook', standalone: 'Stands alone', payoff: 'Payoff', interest: 'Interest', density: 'Tightness' }
-const fmt = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`
-const isActive = (p: Project) => p.status === 'running' || p.status === 'queued'
 
 /** Preference kept in localStorage; storage can be blocked, so every access is guarded. */
 function usePref<T extends string>(key: string, initial: T, allowed: readonly T[]): [T, (v: T) => void] {
@@ -36,9 +32,21 @@ function usePolling(fn: () => Promise<void>, ms: number) {
   }, [fn, ms])
 }
 
+/** The open project lives in the URL hash, so reload and the Back button keep working. */
+function useRoute(): [string | null, (id: string | null) => void] {
+  const read = () => window.location.hash.slice(1) || null
+  const [id, setId] = useState(read)
+  useEffect(() => {
+    const on = () => setId(read())
+    window.addEventListener('hashchange', on)
+    return () => window.removeEventListener('hashchange', on)
+  }, [])
+  return [id, (next) => { window.location.hash = next ?? '' }]
+}
+
 export default function App() {
-  const [projects, setProjects] = useState<Project[]>([])
-  const [selected, setSelected] = useState<string | null>(null)
+  const [projects, setProjects] = useState<Project[] | null>(null)
+  const [selected, setSelected] = useRoute()
   const [detail, setDetail] = useState<Project | null>(null)
   const [health, setHealth] = useState<Health | null>(null)
   const [showSettings, setShowSettings] = useState(false)
@@ -57,75 +65,47 @@ export default function App() {
     try { await fn(); await refresh() } catch (e) { setError((e as Error).message) }
   }
   const llmOk = !!health?.llm.ok && !!health?.llm.model_present
+  const current = detail && detail.id === selected ? detail : null
+  const missing = selected !== null && projects !== null && !projects.some((p) => p.id === selected)
 
   return (
     <div className="app">
-      <header className="topbar">
-        <div className="brand">Clipper</div>
-        <div className="badges">
-          <span className={`badge ${health?.ffmpeg ? 'ok' : 'bad'}`}>{health?.ffmpeg ? `ffmpeg · ${health.encoder === 'h264_nvenc' ? 'GPU encode' : 'CPU encode'}` : 'ffmpeg missing'}</span>
-          <span className={`badge ${llmOk ? 'ok' : 'bad'}`}>
-            {!health ? 'Checking…' : !health.llm.ok ? 'Model server offline' : health.llm.model_present ? health.settings.llm.model : `Model "${health.settings.llm.model}" not installed`}
-          </span>
-          <button className="ghost" onClick={() => setShowSettings(true)}>Settings</button>
-        </div>
-      </header>
-      {error && <div className="banner error top" role="alert" onClick={() => setError(null)}>{error} <small>(click to dismiss)</small></div>}
-      <div className="layout">
-        <aside aria-label="Projects">
-          <Import onCreate={(p) => { setSelected(p.id); setDetail(null) }} onError={setError} />
-          <ul className="projects">
-            {projects.map((p) => (
+      <nav className="side" aria-label="Main">
+        <a className="brand" href="#">Clipper</a>
+        <a className="navlink" href="#" aria-current={selected ? undefined : 'page'}>Dashboard</a>
+        <div className="sidelist">
+          <h2>Videos</h2>
+          <ul>
+            {(projects ?? []).map((p) => (
               <li key={p.id}>
-                <button className="item" aria-current={p.id === selected} onClick={() => { setSelected(p.id); setDetail(null) }}>
-                  <div className="ptitle">{p.title || p.id}</div>
-                  <div className="pmeta"><span className={`pill ${p.status}`}>{p.status}</span><span>{STAGE_LABEL[p.stage] ?? p.stage}</span></div>
-                  {isActive(p) && <progress max={1} value={p.progress} aria-label={`${p.title} progress`} />}
-                </button>
+                <a className="navlink" href={`#${p.id}`} aria-current={p.id === selected ? 'page' : undefined} title={p.title}>
+                  <span className={`dot ${p.status}`} aria-hidden="true" />
+                  <span className="ptitle">{p.title || p.id}</span>
+                  <span className="sr">, {p.status}</span>
+                </a>
               </li>
             ))}
-            {projects.length === 0 && <li className="empty">Nothing here yet.</li>}
           </ul>
-        </aside>
-        <main>
-          {detail ? (
-            <ProjectView p={detail} guard={guard} onDeleted={() => { setSelected(null); setDetail(null) }} />
-          ) : selected ? (
-            <p className="empty">Loading…</p>
-          ) : (
-            <section className="hero">
-              <h2>Turn a long video into Shorts and Reels</h2>
-              <ol>
-                <li>Paste a YouTube link or a video file path on the left.</li>
-                <li>Confirm you own it or have permission to use it.</li>
-                <li>Review the highlights it finds, render, and export.</li>
-              </ol>
-              <small>Everything runs on this computer with your local model.</small>
-            </section>
-          )}
-        </main>
-      </div>
+        </div>
+        <div className="sidefoot">
+          <span className={`badge ${!health ? '' : llmOk && health.ffmpeg ? 'ok' : 'bad'}`}>
+            {!health ? 'Checking…' : llmOk && health.ffmpeg ? 'Ready to clip' : !health.ffmpeg ? 'ffmpeg missing' : !health.llm.ok ? 'Model server offline' : 'Model not installed'}
+          </span>
+          <button type="button" className="ghost" onClick={() => setShowSettings(true)} disabled={!health}>Settings</button>
+        </div>
+      </nav>
+      <main>
+        {error && <div className="banner error dismiss" role="alert"><span>{error}</span><button type="button" className="ghost" onClick={() => setError(null)}>Dismiss</button></div>}
+        {!selected || missing ? (
+          <Dashboard projects={projects} health={health} onOpen={setSelected} onError={setError} onSettings={() => setShowSettings(true)} />
+        ) : current ? (
+          <ProjectView key={current.id} p={current} guard={guard} onDeleted={() => setSelected(null)} />
+        ) : (
+          <p className="empty">Loading…</p>
+        )}
+      </main>
       {showSettings && health && <SettingsDialog health={health} onClose={() => { setShowSettings(false); loadHealth() }} />}
     </div>
-  )
-}
-
-function Import({ onCreate, onError }: { onCreate: (p: Project) => void; onError: (m: string) => void }) {
-  const [src, setSrc] = useState('')
-  const [ok, setOk] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setBusy(true)
-    try { const p = await api.create(src.trim(), ok); setSrc(''); onCreate(p) } catch (err) { onError((err as Error).message) } finally { setBusy(false) }
-  }
-  return (
-    <form className="import" onSubmit={submit}>
-      <h2>New project</h2>
-      <input aria-label="YouTube URL or video file path" autoComplete="off" placeholder="YouTube URL or C:\videos\talk.mp4" value={src} onChange={(e) => setSrc(e.target.value)} />
-      <label className="check"><input type="checkbox" checked={ok} onChange={(e) => setOk(e.target.checked)} /><span>I own this video or have permission to use it</span></label>
-      <button type="submit" disabled={!src.trim() || !ok || busy}>{busy ? 'Starting…' : 'Create clips'}</button>
-    </form>
   )
 }
 
@@ -153,16 +133,20 @@ function ProjectView({ p, guard, onDeleted }: { p: Project; guard: (f: () => Pro
   const [sort, setSort] = usePref<Sort>('clipper.sort', 'rank', ['rank', 'time'])
   const [hideSkipped, setHideSkipped] = useState(false)
   const skipped = cands.filter((c) => c.state === 'rejected').length
-  const shown = useMemo(() => {
-    const a = hideSkipped ? cands.filter((c) => c.state !== 'rejected') : [...cands]
-    return a.sort(sort === 'time' ? (x, y) => x.start_s - y.start_s : (x, y) => x.rank - y.rank)
-  }, [cands, sort, hideSkipped])
+  // `cands` is a fresh array every render (derived from props), so useMemo would never hit anyway: just compute it.
+  const shown = (hideSkipped ? cands.filter((c) => c.state !== 'rejected') : [...cands])
+    .sort(sort === 'time' ? (x, y) => x.start_s - y.start_s : (x, y) => x.rank - y.rank)
+  const rerun = (from?: string) => {
+    if (cands.length && !confirm('Re-running replaces all clips. Your edits and rendered videos for them will be deleted. Continue?')) return
+    guard(() => api.retry(p.id, from))
+  }
 
   return (
     <div>
       <div className="phead">
         <div>
-          <h2>{p.title}</h2>
+          <a className="back" href="#">← Dashboard</a>
+          <h1>{p.title}</h1>
           <div className="pmeta">
             <span className={`pill ${p.status}`}>{p.status}</span>
             {p.duration_s ? <span>{fmt(p.duration_s)} long</span> : null}
@@ -171,8 +155,8 @@ function ProjectView({ p, guard, onDeleted }: { p: Project; guard: (f: () => Pro
         </div>
         <div className="actions">
           {running && <button className="ghost" onClick={() => guard(() => api.cancel(p.id))}>Cancel</button>}
-          {!running && <button className="ghost" onClick={() => guard(() => api.retry(p.id))}>Re-run</button>}
-          {!running && p.status === 'ready' && <button className="ghost" onClick={() => guard(() => api.retry(p.id, 'asr'))}>Re-transcribe</button>}
+          {!running && <button className="ghost" onClick={() => rerun()}>Re-run</button>}
+          {!running && p.status === 'ready' && <button className="ghost" onClick={() => rerun('asr')}>Re-transcribe</button>}
           {anyDone && <button onClick={() => guard(() => api.exportZip(p.id))}>Export ZIP</button>}
           {!running && <button className="ghost danger" onClick={() => { if (confirm('Delete this project and its files?')) guard(async () => { await api.remove(p.id); onDeleted() }) }}>Delete</button>}
         </div>
@@ -203,7 +187,9 @@ function ProjectView({ p, guard, onDeleted }: { p: Project; guard: (f: () => Pro
             {skipped > 0 && <label className="check inline"><input type="checkbox" checked={hideSkipped} onChange={(e) => setHideSkipped(e.target.checked)} /><span>Hide skipped ({skipped})</span></label>}
             <span className="count" role="status">{shown.length} of {cands.length} shown</span>
           </div>
-          <div className={`cands ${view}`}>{shown.map((c) => <CandidateCard key={c.id} c={c} view={view} guard={guard} />)}</div>
+          <div className={`cands ${view}`}>
+            {shown.map((c) => <CandidateCard key={`${c.id}:${c.start_s}:${c.end_s}:${c.title}`} c={c} view={view} guard={guard} />)}
+          </div>
         </>
       )}
       <details className="log"><summary>Activity log</summary>
@@ -228,12 +214,13 @@ function RubricBars({ rub }: { rub: Record<string, number> }) {
 }
 
 function CandidateCard({ c, view, guard }: { c: Candidate; view: View; guard: (f: () => Promise<unknown>) => Promise<void> }) {
+  // Local edits are reset by remounting (see the `key` passed from the parent) rather than an effect:
+  // React is the "external system" owner of start_s/end_s/title here, so syncing them in should just be initial state.
   const [start, setStart] = useState(c.start_s)
   const [end, setEnd] = useState(c.end_s)
   const [title, setTitle] = useState(c.title)
   const [style, setStyle] = useState('pop')
   const [captions, setCaptions] = useState(true)
-  useEffect(() => { setStart(c.start_s); setEnd(c.end_s); setTitle(c.title) }, [c.start_s, c.end_s, c.title])
   const dirty = start !== c.start_s || end !== c.end_s || title !== c.title
   const r = c.latest_render
   const busy = r?.status === 'queued' || r?.status === 'running'

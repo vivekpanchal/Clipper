@@ -8,7 +8,7 @@ import json
 import shutil
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 from . import asr, config, db, highlights, ingest, llm, media, render, transcript
@@ -16,6 +16,7 @@ from . import asr, config, db, highlights, ingest, llm, media, render, transcrip
 STAGES = ["ingest", "audio", "asr", "highlights"]
 _cancel: set[str] = set()
 _cancel_lock = threading.Lock()
+_jobs: dict[str, Future] = {}
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipeline")
 _render_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="render")
 
@@ -33,6 +34,9 @@ class StageError(Exception):
 def request_cancel(pid: str) -> None:
     with _cancel_lock:
         _cancel.add(pid)
+        job = _jobs.get(pid)
+    if job and job.cancel():  # still waiting in the queue, so run() will never report it
+        _set(pid, "cancelled", 0.0, "cancelled")
 
 
 def _cancelled(pid: str) -> bool:
@@ -68,6 +72,11 @@ def run(pid: str, force_from: str | None = None) -> None:
     settings = config.get_settings()
     pdir = config.project_dir(pid)
     log = lambda m, lvl="info": db.log(pid, m, lvl)  # noqa: E731
+
+    def check() -> None:
+        if _cancelled(pid):
+            raise Cancelled()
+
     stage = "preflight"
     try:
         p = db.one("SELECT * FROM projects WHERE id=?", (pid,))
@@ -75,8 +84,8 @@ def run(pid: str, force_from: str | None = None) -> None:
             return
         if not p["attested"]:
             raise StageError("preflight", "Confirm you own this video or have permission to use it.", "not_attested")
-        with _cancel_lock:
-            _cancel.discard(pid)
+        if _cancelled(pid):
+            raise Cancelled()
         if force_from:
             _drop_from(pdir, pid, force_from)
         _set(pid, "preflight", 0.0)
@@ -132,23 +141,32 @@ def run(pid: str, force_from: str | None = None) -> None:
         model = llm.get_model(settings)
         cfg = settings["clips"]
         log(f"finding highlights with {model.name} over {len(sents)} sentences")
-        found = highlights.propose(model, sents, t["words"], pr.duration, cfg, log, lambda f: _set(pid, "highlights", 0.65 + 0.2 * f))
+        found = highlights.propose(model, sents, t["words"], pr.duration, cfg, log, lambda f: (check(), _set(pid, "highlights", 0.65 + 0.2 * f)))
+        check()
         log(f"{len(found)} candidate spans proposed")
         if not found:
             raise StageError(stage, "The model found no clip-worthy moments. Try a different model or a longer video.", "no_candidates")
         _set(pid, "highlights", 0.85)
         scored = highlights.score(model, found, t["words"], cfg, log)
+        check()
         chosen = highlights.select(scored, cfg["count"])
         _set(pid, "highlights", 0.93)
         highlights.package(model, chosen, log)
+        check()
+        old = db.query("SELECT r.path FROM renders r JOIN candidates c ON c.id=r.candidate_id WHERE c.project_id=? AND r.path IS NOT NULL", (pid,))
         db.replace_candidates(pid, chosen)
+        for r in old:  # their rows are gone with the old candidates
+            try:
+                Path(r["path"]).unlink(missing_ok=True)
+            except OSError as e:  # Windows keeps a file that is being played locked
+                log(f"could not delete old render: {e}", "warn")
         _set(pid, "done", 1.0, "ready")
         log(f"done: {len(chosen)} clips ready")
     except Cancelled:
         _set(pid, "cancelled", 0.0, "cancelled")
         log("cancelled", "warn")
     except Exception as e:  # anything unexpected still lands as a readable failure on the project
-        if "DownloadCancelled" in type(e).__name__:
+        if _cancelled(pid):  # the downloader and transcriber raise their own errors on cancel
             _set(pid, "cancelled", 0.0, "cancelled")
             return
         logdir = config.DATA / "logs"
@@ -164,7 +182,9 @@ def run(pid: str, force_from: str | None = None) -> None:
 
 def enqueue(pid: str, force_from: str | None = None) -> None:
     db.update("projects", pid, status="queued", stage="queued", error=None)
-    _pool.submit(run, pid, force_from)
+    with _cancel_lock:
+        _cancel.discard(pid)  # a cancel belongs to the previous job
+        _jobs[pid] = _pool.submit(run, pid, force_from)
 
 
 def new_render(candidate_id: str, *, start_s: float | None = None, end_s: float | None = None, options: dict | None = None) -> str:

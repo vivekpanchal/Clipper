@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "clipper", "runtimeExecutable": "uv", "runtimeArgs": ["run", "clipper", "serve"], "port": 8765 }
+  ]
+}

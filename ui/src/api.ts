@@ -8,7 +8,7 @@ export type Candidate = {
 export type Project = {
   id: string; title: string; url: string | null; path: string | null; status: string; stage: string; progress: number
   error: { stage: string; code: string; message: string } | null; duration_s: number | null; language: string | null
-  created_at: string; candidates?: Candidate[]; events?: { ts: string; level: string; message: string }[]
+  created_at: string; clip_count?: number; rendered_count?: number; candidates?: Candidate[]; events?: { ts: string; level: string; message: string }[]
 }
 export type Health = {
   ffmpeg: boolean; encoder: string | null; free_gb: number

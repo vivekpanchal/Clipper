@@ -206,6 +206,9 @@ def render_job(render_id: str) -> None:
         out = pdir / "renders" / f"{row['candidate_id']}_{render_id}.mp4"
         facts = render_clip(src, row["start_s"], row["end_s"], words, out, pdir / "work" / render_id,
                             style=opts.get("style", "pop"), captions=opts.get("captions", True))
+        if not db.one("SELECT 1 FROM renders WHERE id=?", (render_id,)):  # clip replaced or deleted meanwhile
+            out.unlink(missing_ok=True)
+            return
         db.update("renders", render_id, status="done", path=str(out), finished_at=db.now(), error=None)
         db.log(pid, f"rendered {out.name} ({facts['encoder']}, {facts['duration']:.0f}s)")
     except Exception as e:  # keep the project usable; surface the reason on this render only

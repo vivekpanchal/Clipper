@@ -31,7 +31,8 @@ app = FastAPI(title="Clipper", version="0.1.0", lifespan=lifespan)
 
 @app.middleware("http")
 async def local_only(request: Request, call_next):
-    host = (request.headers.get("host") or "").rsplit(":", 1)[0] if not (request.headers.get("host") or "").startswith("[") else "[::1]"
+    raw = request.headers.get("host") or ""
+    host = raw[: raw.find("]") + 1] if raw.startswith("[") else raw.rsplit(":", 1)[0]
     if host not in LOCAL_HOSTS:  # blocks DNS-rebinding style access
         return JSONResponse({"detail": "Local access only"}, status_code=403)
     origin = request.headers.get("origin")
@@ -119,14 +120,33 @@ def get_settings():
 
 @app.put("/api/settings")
 def put_settings(patch: dict):
-    allowed = set(config.DEFAULTS)
-    if not set(patch) <= allowed:
-        raise HTTPException(400, f"Unknown settings sections: {sorted(set(patch) - allowed)}")
+    _check_settings(patch, config.DEFAULTS, "")
+    merged = config._merge(config.get_settings(), patch)
+    c = merged["clips"]
+    if not (0 < c["min_s"] <= c["target_s"] <= c["max_s"] <= 180) or not (1 <= c["count"] <= 50):
+        raise HTTPException(400, "Clip lengths need 0 < min <= target <= max <= 180 s, and count 1-50.")
     return config.update_settings(patch)
 
 
+def _check_settings(patch: dict, defaults: dict, prefix: str) -> None:
+    """Reject unknown keys and values whose type differs from the default, so a bad value fails here, not mid-pipeline."""
+    if not isinstance(patch, dict):
+        raise HTTPException(400, f"Setting '{prefix.rstrip('.')}' must be an object")
+    for k, v in patch.items():
+        if k not in defaults:
+            raise HTTPException(400, f"Unknown setting: {prefix}{k}")
+        d = defaults[k]
+        if isinstance(d, dict):
+            _check_settings(v, d, f"{prefix}{k}.")
+        elif d is None:
+            if v is not None and not isinstance(v, str):
+                raise HTTPException(400, f"Setting {prefix}{k} must be text or null")
+        elif isinstance(v, bool) != isinstance(d, bool) or not isinstance(v, (int, float) if isinstance(d, (int, float)) else type(d)):
+            raise HTTPException(400, f"Setting {prefix}{k} must be {type(d).__name__}")
+
+
 class ApiKey(BaseModel):
-    key: str
+    key: str = Field(min_length=1)
 
 
 @app.get("/api/settings/api-key")
@@ -159,7 +179,13 @@ def create_project(body: NewProject):
 
 @app.get("/api/projects")
 def list_projects():
-    return [_project_view(p) for p in db.query("SELECT * FROM projects ORDER BY created_at DESC")]
+    counts = {r["project_id"]: r for r in db.query(
+        "SELECT c.project_id, COUNT(DISTINCT c.id) AS clips, COUNT(DISTINCT CASE WHEN r.status='done' THEN c.id END) AS rendered "
+        "FROM candidates c LEFT JOIN renders r ON r.candidate_id=c.id GROUP BY c.project_id")}
+    return [
+        _project_view(p) | {"clip_count": counts.get(p["id"], {}).get("clips", 0), "rendered_count": counts.get(p["id"], {}).get("rendered", 0)}
+        for p in db.query("SELECT * FROM projects ORDER BY created_at DESC")
+    ]
 
 
 @app.get("/api/projects/{pid}")
@@ -172,6 +198,8 @@ def retry(pid: str, body: RetryRequest | None = None):
     p = _project_or_404(pid)
     if p["status"] in ("running", "queued"):
         raise HTTPException(409, "Already running")
+    if db.one("SELECT 1 FROM renders r JOIN candidates c ON c.id=r.candidate_id WHERE c.project_id=? AND r.status IN ('queued','running')", (pid,)):
+        raise HTTPException(409, "Wait for the clips that are rendering to finish first")
     pipeline.enqueue(pid, body.from_stage if body else None)
     return {"queued": True}
 
@@ -261,6 +289,11 @@ def export(pid: str, body: ExportRequest | None = None):
     want = set(body.candidate_ids) if body and body.candidate_ids else None
     out = config.project_dir(pid) / "exports"
     out.mkdir(exist_ok=True)
+    for old in out.glob("*.zip"):  # only the newest export is kept; each one is a full copy of the renders
+        try:
+            old.unlink()
+        except OSError:  # Windows locks a file that is still being downloaded
+            pass
     zpath = out / f"clips_{db.now().replace(':', '').replace('-', '')}.zip"
     n = 0
     with zipfile.ZipFile(zpath, "w", zipfile.ZIP_STORED) as z:
