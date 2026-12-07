@@ -61,7 +61,8 @@ class OllamaModel:
             "model": self.name,
             "stream": False,
             "format": schema,
-            "options": {"temperature": temperature, "num_ctx": self.num_ctx},
+            "think": False,  # thinking models (gemma4, qwen3) otherwise reason for minutes before any JSON
+            "options": {"temperature": temperature, "num_ctx": self.num_ctx, "num_predict": 4096},  # cap so a runaway reply fails fast
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
         }
         try:
