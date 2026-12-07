@@ -2,6 +2,8 @@
 name = "clipper"
 version = "0.1.0"
 description = "Local-first AI clipper: long video to Shorts and Reels"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "vivekpanchal", email = "vivekpanchal64@gmail.com" }
 ]

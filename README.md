@@ -9,6 +9,7 @@ and renders vertical 9:16 clips with animated word-by-word captions, titles, des
 **Runs fully on your own PC. No uploads, no subscription, no watermark.**
 
 [![CI](https://github.com/vivekpanchal/Clipper/actions/workflows/ci.yml/badge.svg)](https://github.com/vivekpanchal/Clipper/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 ![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB?logo=python&logoColor=white)
 ![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
 ![Whisper](https://img.shields.io/badge/ASR-faster--whisper-74aa9c)
@@ -135,6 +136,10 @@ Data (projects, database, settings, logs, downloads): `data/`.
 
 Issues and pull requests are welcome. Run `uv run pytest`, `uv run ruff check src tests` and, in `ui/`, `npm run lint`
 before opening a PR.
+
+## License
+
+[MIT](LICENSE)
 
 ---
 
