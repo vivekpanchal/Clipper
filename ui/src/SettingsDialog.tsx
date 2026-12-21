@@ -31,6 +31,52 @@ function validate(s: Settings): string | null {
   return null
 }
 
+function YoutubeSignIn() {
+  const [saved, setSaved] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [msg, setMsg] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  useEffect(() => { api.youtubeSignIn().then((r) => setSaved(r.saved)).catch((e) => setMsg({ kind: 'error', text: (e as Error).message })) }, [])
+
+  const run = async (job: () => Promise<unknown>, now: boolean, text: string) => {
+    setBusy(true)
+    setMsg(null)
+    try {
+      await job()
+      setSaved(now)
+      setMsg({ kind: 'ok', text })
+    } catch (e) {
+      setMsg({ kind: 'error', text: (e as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <fieldset>
+      <legend>YouTube sign-in</legend>
+      <p className="hint">Optional. Lets Clipper download age-restricted videos. Used only when YouTube asks for a sign-in.</p>
+      {saved && (
+        <div className="keyrow">
+          <span className="keysaved">Sign-in saved</span>
+          <button type="button" className="ghost danger" disabled={busy} onClick={() => run(api.removeYoutubeSignIn, false, 'Sign-in removed.')}>Remove</button>
+        </div>
+      )}
+      <label>{saved ? 'Replace with a new cookies.txt' : 'cookies.txt file'}
+        <input type="file" accept=".txt" disabled={busy} onChange={(e) => {
+          const f = e.target.files?.[0]
+          e.target.value = ''  // so the same file can be picked again
+          if (f) run(async () => api.saveYoutubeSignIn(await f.text()), true, 'Saved. Retry the video now.')
+        }} />
+      </label>
+      <p className="hint">
+        Sign in to youtube.com in a private window, export that tab's cookies with a cookies.txt browser extension, then close the window.
+        The file works like a password: Clipper keeps only its YouTube part, on this computer. YouTube may restrict accounts used for downloading, so use a spare one.
+      </p>
+      <span role="status" className={`msg ${msg?.kind ?? ''}`}>{msg?.text ?? ''}</span>
+    </fieldset>
+  )
+}
+
 export default function SettingsDialog({ health, onClose }: { health: Health; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
   // A snapshot of the opening settings, taken once: state (not a ref), since `dirty` reads it during render.
@@ -330,6 +376,8 @@ export default function SettingsDialog({ health, onClose }: { health: Health; on
             <label>How many<input type="number" min={1} max={20} value={s.clips.count} onChange={(e) => set('clips', { count: +e.target.value })} /></label>
           </div>
         </fieldset>
+
+        <YoutubeSignIn />
 
         <div className="dfoot">
           <div className="footmsg">

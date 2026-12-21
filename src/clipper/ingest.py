@@ -30,6 +30,26 @@ def validate_local(path: str) -> Path:
     return p
 
 
+def cookies_path() -> Path:
+    return config.DATA / "cookies.txt"
+
+
+def save_cookies(text: str) -> None:
+    """Keep only the YouTube lines of an exported cookies.txt, so logins to other sites are never stored."""
+    keep, names = [], set()
+    for line in text.lstrip("\ufeff").splitlines():
+        f = line.removeprefix("#HttpOnly_").split("\t")
+        if len(f) == 7 and ("." + f[0].lstrip(".").lower()).endswith(".youtube.com"):
+            keep.append(line)
+            names.add(f[5])
+    if not keep:
+        raise MediaError("No YouTube cookies in that file. Export it from a youtube.com tab in cookies.txt (Netscape) format.")
+    if "LOGIN_INFO" not in names or not names & {"SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"}:
+        raise MediaError("That file has no YouTube sign-in. Sign in to youtube.com first, then export again.")
+    config.DATA.mkdir(parents=True, exist_ok=True)
+    cookies_path().write_text("# Netscape HTTP Cookie File\n" + "\n".join(keep) + "\n", encoding="utf-8")
+
+
 def download(url: str, dest_dir: Path, on_progress: Callable[[float], None], cancelled: Callable[[], bool]) -> tuple[Path, dict]:
     import yt_dlp
 
@@ -56,13 +76,28 @@ def download(url: str, dest_dir: Path, on_progress: Callable[[float], None], can
         "retries": 5,
     }
     opts = {k: v for k, v in opts.items() if v is not None}
+
+    def fetch(extra: dict) -> dict:
+        with yt_dlp.YoutubeDL(opts | extra) as ydl:
+            return ydl.extract_info(url, download=True)
+
+    signed_in = cookies_path().is_file()
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            info = fetch({})
+        except yt_dlp.utils.DownloadError as e:
+            if not signed_in or "Sign in to confirm" not in str(e):
+                raise
+            info = fetch({"cookiefile": str(cookies_path())})  # only when YouTube insists, to use the account sparingly
     except yt_dlp.utils.DownloadCancelled:
         raise
     except Exception as e:  # yt-dlp raises many types; surface a readable message
-        raise MediaError(f"Download failed: {str(e)[-300:]}") from e
+        if "Sign in to confirm" in str(e):
+            raise MediaError(
+                "YouTube did not accept your saved sign-in for this video. It may have expired, or the account may not be "
+                "age-verified. Add a fresh one under YouTube sign-in in Settings, then retry." if signed_in else
+                "YouTube only gives this video to a signed-in account. Add yours under YouTube sign-in in Settings, then retry.") from e
+        raise MediaError(f"Download failed: {str(e)[:300]}") from e
     files = sorted(dest_dir.glob("source.*"), key=lambda p: p.stat().st_size, reverse=True)
     files = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     if not files:
