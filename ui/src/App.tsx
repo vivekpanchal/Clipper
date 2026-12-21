@@ -89,7 +89,7 @@ export default function App() {
         </div>
         <div className="sidefoot">
           <span className={`badge ${!health ? '' : llmOk && health.ffmpeg ? 'ok' : 'bad'}`}>
-            {!health ? 'Checking…' : llmOk && health.ffmpeg ? 'Ready to clip' : !health.ffmpeg ? 'ffmpeg missing' : !health.llm.ok ? 'Model server offline' : 'Model not installed'}
+            {!health ? 'Checking…' : llmOk && health.ffmpeg ? 'Ready to clip' : !health.ffmpeg ? 'ffmpeg missing' : !health.llm.ok ? (health.llm.error || 'Model server offline') : 'Model not installed'}
           </span>
           <button type="button" className="ghost" onClick={() => setShowSettings(true)} disabled={!health}>Settings</button>
         </div>

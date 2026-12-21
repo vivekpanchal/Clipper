@@ -197,4 +197,4 @@ def test_api_export_keeps_only_newest_zip(client, data):
 def test_api_host_check_handles_ipv6_and_empty_key(client):
     assert client.get("/api/projects", headers={"host": "[::1]:8765"}).status_code == 200
     assert client.get("/api/projects", headers={"host": "[::ffff:1.2.3.4]:8765"}).status_code == 403
-    assert client.put("/api/settings/api-key", json={"key": ""}).status_code == 422
+    assert client.put("/api/llm/keys/openrouter", json={"key": ""}).status_code == 422

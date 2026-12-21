@@ -105,7 +105,7 @@ function VideoCard({ p, onOpen }: { p: Project; onOpen: (id: string) => void }) 
 function SystemPanel({ health, onSettings }: { health: Health | null; onSettings: () => void }) {
   const rows = health
     ? [
-        ['Language model', !health.llm.ok ? 'Server offline' : health.llm.model_present ? health.settings.llm.model : `${health.settings.llm.model} not installed`, health.llm.ok && health.llm.model_present],
+        ['Language model', !health.llm.ok ? (health.llm.error || 'Server offline') : health.llm.model_present ? health.settings.llm.model : `${health.settings.llm.model} not installed`, health.llm.ok && health.llm.model_present],
         ['Video encoder', !health.ffmpeg ? 'ffmpeg missing' : health.encoder === 'h264_nvenc' ? 'GPU (NVENC)' : 'CPU', health.ffmpeg],
         ['Transcription', health.settings.asr.model, true],
         ['Free disk', `${health.free_gb} GB`, health.free_gb >= 3],

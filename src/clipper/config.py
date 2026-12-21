@@ -4,27 +4,29 @@ from __future__ import annotations
 import copy
 import json
 import os
+import re
 import shutil
 from pathlib import Path
-from threading import Lock
+from threading import RLock
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = Path(os.environ.get("CLIPPER_DATA", ROOT / "data"))
 
 DEFAULTS: dict = {
     "llm": {
-        "provider": "ollama",  # ollama | openai_compat
+        "provider": "ollama",  # a preset id from llm.PRESETS; the old "openai_compat" is migrated on load
         "base_url": "http://localhost:11434",
         "model": "gemma3:12b",
         "num_ctx": 16384,
         "timeout_s": 900,
+        "consented": [],  # providers the user agreed to send transcripts to
     },
     "asr": {"model": "large-v3-turbo", "device": "auto", "compute_type": "float16", "language": None},
     "clips": {"min_s": 30, "target_s": 60, "max_s": 75, "count": 8},
     "render": {"encoder": "auto", "cq": 21, "preset": "p5"},
 }
 
-_lock = Lock()
+_lock = RLock()  # get_settings may write (migration) while update_settings holds the lock
 
 
 def _merge(base: dict, patch: dict) -> dict:
@@ -40,7 +42,7 @@ def settings_path() -> Path:
     return DATA / "settings.json"
 
 
-def get_settings() -> dict:
+def _read() -> dict:
     out = copy.deepcopy(DEFAULTS)
     p = settings_path()
     if p.exists():
@@ -51,18 +53,123 @@ def get_settings() -> dict:
     return out
 
 
+def get_settings() -> dict:
+    out = _read()
+    if out["llm"]["provider"] == "openai_compat" or _pending_path().exists():
+        out = _migrate_openai_compat()
+    return out
+
+
+def _write(cur: dict) -> None:
+    DATA.mkdir(parents=True, exist_ok=True)
+    tmp = settings_path().with_suffix(".tmp")
+    tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
+    tmp.replace(settings_path())
+
+
 def update_settings(patch: dict) -> dict:
     with _lock:
-        cur = get_settings()
+        cur = get_settings()  # re-read (and migrated) inside the lock, so a concurrent write is not lost
         _merge(cur, patch)
-        DATA.mkdir(parents=True, exist_ok=True)
-        tmp = settings_path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(cur, indent=2), encoding="utf-8")
-        tmp.replace(settings_path())
+        _write(cur)
     return cur
 
 
-def get_api_key(name: str = "llm") -> str | None:
+def infer_preset(base_url: str, *, has_key: bool = False) -> str:
+    """Preset id for an old openai_compat base URL: the preset on the same host and port, else custom.
+    A local server other than Ollama that was used with a key becomes custom, since local presets take no key."""
+    from urllib.parse import urlparse
+
+    from .llm import PRESETS, is_local_url
+
+    try:
+        u = urlparse(base_url.strip())
+        host, port = (u.hostname or "").lower(), u.port
+    except ValueError:
+        return "custom"
+    for p in PRESETS:
+        if not p["base_url"] or p["id"] == "custom":
+            continue
+        pu = urlparse(p["base_url"])
+        if p["local"]:
+            if is_local_url(base_url) and port == pu.port and (p["id"] == "ollama" or not has_key):
+                return p["id"]
+        elif host == pu.hostname:
+            return p["id"]
+    return "custom"
+
+
+def _pending_path() -> Path:
+    """Names the keyring slot the legacy "llm" key still has to move to, while the key store refuses the move."""
+    return DATA / "legacy_key_pending"
+
+
+def _migrate_openai_compat() -> dict:
+    """One-time upgrade: provider openai_compat becomes a preset, and the single legacy "llm" key moves to that
+    preset's own slot. The user already chose to send transcripts there, so the preset counts as consented.
+    The settings are written at once; if the key store fails, the pending move is recorded in a file and retried
+    on every load until it succeeds, so the key is never orphaned. Idempotent."""
+    from .llm import accepts_key
+
+    with _lock:
+        cur = _read()  # re-read inside the lock: another thread may have migrated or written meanwhile
+        llm = cur["llm"]
+        if llm["provider"] == "openai_compat":
+            pid = infer_preset(llm.get("base_url") or "", has_key=_legacy_key_present())
+            llm["provider"] = pid
+            if pid == "ollama":  # the native adapter adds /api/... itself
+                llm["base_url"] = re.sub(r"/v1$", "", (llm.get("base_url") or "").strip().rstrip("/"))
+            consented = [c for c in llm.get("consented") or [] if isinstance(c, str)]
+            llm["consented"] = consented if pid in consented else [*consented, pid]
+            if accepts_key(pid):  # local presets take no key: leave the legacy one alone
+                DATA.mkdir(parents=True, exist_ok=True)
+                _pending_path().write_text(f"llm:{pid}", encoding="utf-8")  # before the settings, so a crash still retries
+            _write(cur)
+        pending = _pending_path()
+        if pending.exists():
+            try:
+                _move_legacy_key(pending.read_text(encoding="utf-8").strip())
+                pending.unlink(missing_ok=True)
+            except Exception:
+                pass  # keyring locked or failing: try again on the next load
+    return cur
+
+
+def _legacy_key_present() -> bool:
+    try:
+        import keyring
+        from keyring.errors import NoKeyringError
+    except ImportError:
+        return False
+    try:
+        return bool(keyring.get_password("clipper", "llm"))
+    except NoKeyringError:
+        return False
+    except Exception:
+        return True  # cannot tell: assume there is one, so it is not stranded on a preset that takes no key
+
+
+def _move_legacy_key(dest: str) -> None:
+    try:
+        import keyring
+        from keyring.errors import NoKeyringError
+    except ImportError:
+        return
+    try:
+        old = keyring.get_password("clipper", "llm")
+    except NoKeyringError:
+        return  # no key store, so no key to move
+    if not old:
+        return
+    if not keyring.get_password("clipper", dest):
+        keyring.set_password("clipper", dest, old)
+    try:
+        keyring.delete_password("clipper", "llm")
+    except Exception:
+        pass  # the copy is in place; a stale legacy entry is harmless
+
+
+def get_api_key(name: str) -> str | None:
     try:
         import keyring
 
@@ -71,10 +178,20 @@ def get_api_key(name: str = "llm") -> str | None:
         return None
 
 
-def set_api_key(value: str, name: str = "llm") -> None:
+def set_api_key(value: str, name: str) -> None:
     import keyring
 
     keyring.set_password("clipper", name, value)
+
+
+def delete_api_key(name: str) -> None:
+    import keyring
+    from keyring.errors import PasswordDeleteError
+
+    try:
+        keyring.delete_password("clipper", name)
+    except PasswordDeleteError:
+        pass  # nothing stored
 
 
 def ffmpeg() -> str:

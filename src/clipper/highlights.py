@@ -217,7 +217,7 @@ def propose(
         try:
             out = llm.complete_validated(model, system, lines, PROPOSE_SCHEMA, lambda o: _validate_proposal(o, a, b - 1))
         except llm.LLMError as e:
-            if e.code in ("llm_unreachable",):
+            if e.code in llm.FATAL_CODES:  # every window would fail the same way
                 raise
             log(f"window {wi + 1}/{len(wins)} skipped: {e}")
             continue

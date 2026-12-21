@@ -16,11 +16,18 @@ export type Health = {
   settings: Settings
 }
 export type Settings = {
-  llm: { provider: string; base_url: string; model: string; num_ctx: number; timeout_s: number }
+  llm: { provider: string; base_url: string; model: string; num_ctx: number; timeout_s: number; consented: string[] }
   asr: { model: string; device: string; compute_type: string; language: string | null }
   clips: { min_s: number; target_s: number; max_s: number; count: number }
   render: { encoder: string; cq: number; preset: string }
 }
+export type Preset = {
+  id: string; label: string; base_url: string; local: boolean; needs_key: boolean; key_url: string | null; recommended_model: string | null
+}
+export type LlmErrorCode = 'auth' | 'no_credits' | 'rate_limited' | 'model_not_found' | 'bad_url' | 'invalid_url' | 'unreachable' | 'timeout' | 'bad_output' | 'server_error' | 'bad_request'
+export type LlmError = { code: LlmErrorCode; message: string }
+export type LlmModels = { models: { id: string; free: boolean }[]; error: LlmError | null }
+export type LlmTest = { ok: boolean; seconds: number; error: LlmError | null }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...init })
@@ -43,8 +50,14 @@ export const api = {
   remove: (id: string) => req<void>(`/api/projects/${id}`, { method: 'DELETE' }),
   patchCandidate: (id: string, p: Partial<Candidate>) => req<Candidate>(`/api/candidates/${id}`, { method: 'PATCH', ...body(p) }),
   render: (id: string, style: string, captions: boolean) => req<{ render_id: string }>(`/api/candidates/${id}/render`, { method: 'POST', ...body({ style, captions }) }),
-  keyStored: () => req<{ stored: boolean }>('/api/settings/api-key'),
-  saveKey: (key: string) => req<{ stored: boolean }>('/api/settings/api-key', { method: 'PUT', ...body({ key }) }),
+  presets: () => req<Preset[]>('/api/llm/presets'),
+  llmKeys: () => req<Record<string, boolean>>('/api/llm/keys'),
+  saveKey: (provider: string, key: string) => req<{ stored: boolean }>(`/api/llm/keys/${provider}`, { method: 'PUT', ...body({ key }) }),
+  removeKey: (provider: string) => req<void>(`/api/llm/keys/${provider}`, { method: 'DELETE' }),
+  llmModels: (provider: string, base_url: string, signal?: AbortSignal) =>
+    req<LlmModels>(`/api/llm/models?${new URLSearchParams({ provider, base_url })}`, { signal }),
+  testLlm: (provider: string, base_url: string, model: string) =>
+    req<LlmTest>('/api/llm/test', { method: 'POST', ...body({ provider, base_url, model }) }),
   saveSettings: (p: Partial<Settings>) => req<Settings>('/api/settings', { method: 'PUT', ...body(p) }),
   exportZip: async (pid: string, ids?: string[]) => {
     const r = await fetch(`/api/projects/${pid}/export`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ candidate_ids: ids ?? null }) })
