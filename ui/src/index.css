@@ -60,6 +60,7 @@ input:not([type=checkbox]), select, textarea {
   padding: 0 12px; min-height: 40px; width: 100%;
 }
 input::placeholder { color: var(--muted); }
+input[type=file] { padding-block: 8px; }
 label { display: block; font-size: .8125rem; color: var(--muted); margin-top: 10px; }
 label > input:not([type=checkbox]), label > select { margin-top: 4px; }
 .check { display: flex; gap: 10px; align-items: flex-start; color: var(--text); font-size: .875rem; margin: 10px 0; }

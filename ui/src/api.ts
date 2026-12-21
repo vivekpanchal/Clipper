@@ -58,6 +58,9 @@ export const api = {
     req<LlmModels>(`/api/llm/models?${new URLSearchParams({ provider, base_url })}`, { signal }),
   testLlm: (provider: string, base_url: string, model: string) =>
     req<LlmTest>('/api/llm/test', { method: 'POST', ...body({ provider, base_url, model }) }),
+  youtubeSignIn: () => req<{ saved: boolean }>('/api/youtube/cookies'),
+  saveYoutubeSignIn: (text: string) => req<{ saved: boolean }>('/api/youtube/cookies', { method: 'PUT', ...body({ text }) }),
+  removeYoutubeSignIn: () => req<void>('/api/youtube/cookies', { method: 'DELETE' }),
   saveSettings: (p: Partial<Settings>) => req<Settings>('/api/settings', { method: 'PUT', ...body(p) }),
   exportZip: async (pid: string, ids?: string[]) => {
     const r = await fetch(`/api/projects/${pid}/export`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ candidate_ids: ids ?? null }) })

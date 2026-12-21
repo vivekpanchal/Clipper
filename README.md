@@ -127,6 +127,8 @@ Only use videos you own or have permission to use.
 - Failures show in the project page with a reason; full tracebacks are in `data/logs/pipeline.log`.
 - "Model server offline": start Ollama. "Model not installed": `ollama pull <name>`.
 - Thinking models (Gemma 4, Qwen 3) are supported: Clipper turns their thinking mode off so JSON answers come back fast.
+- "YouTube only gives this video to a signed-in account" (age-restricted videos): add a `cookies.txt` exported from a signed-in
+  youtube.com tab under **Settings > YouTube sign-in**. It is kept in `data/cookies.txt`; treat it like a password.
 - Port 8765 busy: an old copy is still running. Stop it in Task Manager (process `clipper.exe`) and start again.
 - Tests: `uv run pytest` and `uv run ruff check src tests`. CI runs both plus the UI lint and build.
 

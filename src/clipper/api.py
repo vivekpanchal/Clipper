@@ -245,6 +245,29 @@ def llm_test(request: Request, body: LLMTest):
     return llm.test_connection(body.provider, body.base_url, body.model, num_ctx=config.get_settings()["llm"]["num_ctx"])
 
 
+class Cookies(BaseModel):
+    text: str = Field(min_length=1, max_length=2_000_000, description="Contents of an exported cookies.txt")
+
+
+@app.get("/api/youtube/cookies")
+def youtube_cookies():
+    return {"saved": ingest.cookies_path().is_file()}
+
+
+@app.put("/api/youtube/cookies")
+def put_youtube_cookies(body: Cookies):
+    try:
+        ingest.save_cookies(body.text)
+    except media.MediaError as e:
+        raise HTTPException(400, str(e)) from e
+    return {"saved": True}
+
+
+@app.delete("/api/youtube/cookies", status_code=204)
+def delete_youtube_cookies():
+    ingest.cookies_path().unlink(missing_ok=True)
+
+
 @app.post("/api/projects", status_code=201)
 def create_project(body: NewProject):
     if not body.attested:
