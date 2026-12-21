@@ -7,6 +7,7 @@ import shutil
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -121,11 +122,22 @@ def get_settings():
 @app.put("/api/settings")
 def put_settings(patch: dict):
     _check_settings(patch, config.DEFAULTS, "")
+    _check_llm(patch)
     merged = config._merge(config.get_settings(), patch)
     c = merged["clips"]
     if not (0 < c["min_s"] <= c["target_s"] <= c["max_s"] <= 180) or not (1 <= c["count"] <= 50):
         raise HTTPException(400, "Clip lengths need 0 < min <= target <= max <= 180 s, and count 1-50.")
     return config.update_settings(patch)
+
+
+def _check_llm(patch: dict) -> None:
+    lp = patch.get("llm")
+    if not isinstance(lp, dict):
+        return
+    if "provider" in lp and lp["provider"] not in llm.PRESET_IDS:
+        raise HTTPException(400, f"Unknown provider: {lp['provider']}")
+    if "consented" in lp and not all(c in llm.PRESET_IDS for c in lp["consented"]):
+        raise HTTPException(400, "Setting llm.consented must list provider ids")
 
 
 def _check_settings(patch: dict, defaults: dict, prefix: str) -> None:
@@ -149,15 +161,88 @@ class ApiKey(BaseModel):
     key: str = Field(min_length=1)
 
 
-@app.get("/api/settings/api-key")
-def key_status():
-    return {"stored": bool(config.get_api_key())}
+class LLMTest(BaseModel):
+    provider: str
+    base_url: str = ""
+    model: str = Field(min_length=1)
 
 
-@app.put("/api/settings/api-key")
-def put_key(body: ApiKey):
-    config.set_api_key(body.key)
+def _preset_or_400(provider: str) -> dict:
+    p = llm.get_preset(provider)
+    if not p:
+        raise HTTPException(400, f"Unknown provider: {provider}")
+    return p
+
+
+def _same_site_only(request: Request) -> None:
+    """A cross-site page could otherwise make this server send a stored key to a URL of its choosing.
+    Browsers send Sec-Fetch-Site; an older one may send only Origin or Referer, which must then be a loopback page."""
+    site = request.headers.get("sec-fetch-site")
+    if site is not None:
+        if site not in ("same-origin", "none"):
+            raise HTTPException(403, "Cross-site request blocked")
+        return
+    for h in ("origin", "referer"):
+        v = request.headers.get(h)
+        if v is None:
+            continue
+        try:
+            host = urlparse(v).hostname or ""
+        except ValueError:
+            host = ""
+        if host.lower() not in LOCAL_HOSTS:
+            raise HTTPException(403, "Cross-site request blocked")
+
+
+@app.get("/api/llm/presets")
+def llm_presets():
+    return llm.PRESETS
+
+
+@app.get("/api/llm/models")
+def llm_models(request: Request, provider: str, base_url: str = ""):
+    _same_site_only(request)
+    _preset_or_400(provider)
+    try:
+        return {"models": llm.list_models(provider, base_url), "error": None}
+    except llm.LLMError as e:
+        return {"models": [], "error": {"code": e.code, "message": str(e)}}
+
+
+@app.get("/api/llm/keys")
+def llm_keys():
+    return {p["id"]: bool(config.get_api_key(llm.key_name(p["id"]))) for p in llm.PRESETS if llm.accepts_key(p["id"])}
+
+
+@app.put("/api/llm/keys/{provider}")
+def put_llm_key(provider: str, body: ApiKey):
+    _preset_or_400(provider)
+    if not llm.accepts_key(provider):
+        raise HTTPException(400, "This provider runs on this computer and needs no key.")
+    key = body.key.strip()
+    if not key:
+        raise HTTPException(422, "The key is empty.")
+    try:
+        config.set_api_key(key, llm.key_name(provider))
+    except Exception as e:  # no keyring backend on this system
+        raise HTTPException(503, "No secure key store is available on this computer, so the key was not saved.") from e
     return {"stored": True}
+
+
+@app.delete("/api/llm/keys/{provider}", status_code=204)
+def delete_llm_key(provider: str):
+    _preset_or_400(provider)
+    try:
+        config.delete_api_key(llm.key_name(provider))
+    except Exception as e:
+        raise HTTPException(503, "No secure key store is available on this computer.") from e
+
+
+@app.post("/api/llm/test")
+def llm_test(request: Request, body: LLMTest):
+    _same_site_only(request)
+    _preset_or_400(body.provider)
+    return llm.test_connection(body.provider, body.base_url, body.model, num_ctx=config.get_settings()["llm"]["num_ctx"])
 
 
 @app.post("/api/projects", status_code=201)

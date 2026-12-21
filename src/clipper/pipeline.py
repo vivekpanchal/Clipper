@@ -64,8 +64,10 @@ def preflight() -> None:
     if not h["ok"]:
         raise StageError("preflight", h["error"], "llm_unreachable")
     if not h["model_present"]:
-        want = config.get_settings()["llm"]["model"]
-        raise StageError("preflight", f"Model '{want}' is not installed. Run: ollama pull {want}  (installed: {', '.join(h['models']) or 'none'})", "llm_model_missing")
+        cfg = config.get_settings()["llm"]
+        want = cfg["model"]
+        fix = f"Run: ollama pull {want}" if cfg["provider"] == "ollama" else f"Load it in {llm.label_of(cfg['provider'])} or pick another model in Settings."
+        raise StageError("preflight", f"Model '{want}' is not installed. {fix}  (installed: {', '.join(h['models']) or 'none'})", "llm_model_missing")
 
 
 def run(pid: str, force_from: str | None = None) -> None:
