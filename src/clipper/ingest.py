@@ -34,6 +34,7 @@ def download(url: str, dest_dir: Path, on_progress: Callable[[float], None], can
     import yt_dlp
 
     check_disk(dest_dir)
+    cookies = config.DATA / "cookies.txt"  # optional, exported by the user: YouTube wants a sign-in for some videos
 
     def hook(d: dict) -> None:
         if cancelled():
@@ -54,6 +55,7 @@ def download(url: str, dest_dir: Path, on_progress: Callable[[float], None], can
         "ffmpeg_location": str(Path(config.ffmpeg()).parent) if Path(config.ffmpeg()).parent != Path(".") else None,
         "js_runtimes": {"node": {}},
         "retries": 5,
+        "cookiefile": str(cookies) if cookies.is_file() else None,
     }
     opts = {k: v for k, v in opts.items() if v is not None}
     try:
@@ -62,7 +64,11 @@ def download(url: str, dest_dir: Path, on_progress: Callable[[float], None], can
     except yt_dlp.utils.DownloadCancelled:
         raise
     except Exception as e:  # yt-dlp raises many types; surface a readable message
-        raise MediaError(f"Download failed: {str(e)[-300:]}") from e
+        if "confirm your age" in str(e):
+            hint = "The sign-in in {} did not work; export it again" if cookies.is_file() else "Save your YouTube cookies as {}"
+            raise MediaError(f"This video is age-restricted, so YouTube needs a signed-in account. {hint.format(cookies)}, "
+                             "or download the video yourself and paste its file path.") from e
+        raise MediaError(f"Download failed: {str(e)[:300]}") from e
     files = sorted(dest_dir.glob("source.*"), key=lambda p: p.stat().st_size, reverse=True)
     files = [f for f in files if f.suffix.lower() in VIDEO_EXT]
     if not files:
