@@ -670,3 +670,27 @@ def test_other_loopback_addresses_skip_the_system_proxy(keys, monkeypatch):
         publish.save_key(KEY, local)
         publish.test(local)
         assert fake.calls[-1]["trust_env"] is False
+
+
+def test_youtube_reads_the_file_from_a_postiz_on_this_computer(client, keys, monkeypatch, data):
+    """Postiz blocks fetching http://localhost/uploads/... ("Blocked IP"), so YouTube gets the on-disk path instead."""
+    setup_postiz(keys)
+    cid, _ = make_clip(data)
+    fake = Postiz(monkeypatch)
+    fake.answers["/upload"] = [(200, {"id": "m1", "path": "http://localhost:4007/uploads/2026/12/22/x.mp4", "status": "ready"})]
+    client.post(f"/api/candidates/{cid}/publish", json=body(["yt1", "tt1"]))
+    post = next(c for c in fake.calls if c["path"] == "/posts")["json"]
+    images = {p["integration"]["id"]: p["value"][0]["image"] for p in post["posts"]}
+    assert images["yt1"] == [{"id": publish.LOCAL_MEDIA_ID, "path": "/2026/12/22/x.mp4"}]
+    assert images["tt1"] == [{"id": "m1", "path": "http://localhost:4007/uploads/2026/12/22/x.mp4"}]
+    assert all("thumbnail" not in p["settings"] for p in post["posts"])
+
+
+@pytest.mark.parametrize("base,path,want", [
+    (BASE, "http://localhost:4007/uploads/a/b.mp4", "/a/b.mp4"),
+    (BASE, "https://cdn.example.com/uploads/a/b.mp4", None),  # cloud storage: Postiz can fetch it
+    ("https://postiz.example.com/api/public/v1", "http://localhost:4007/uploads/a/b.mp4", None),
+    (BASE, "http://localhost:4007/files/b.mp4", None),
+])
+def test_local_media_path_only_for_a_local_postiz_and_local_storage(base, path, want):
+    assert publish.local_media_path(base, path) == want

@@ -364,15 +364,38 @@ def channel_settings(provider: str, texts: dict, opts: dict) -> tuple[dict, str,
     return {"__type": "facebook", "post_type": "post"}, caption, "public"
 
 
-def build_payload(rows: list[dict], media: dict, when_type: str, scheduled_at: str | None) -> dict:
+LOCAL_MEDIA_ID = "clipper-local"
+
+
+def local_media_path(base_url: str, media_path: str) -> str | None:
+    """For a Postiz on this computer with local storage, the part of an upload URL after /uploads.
+
+    Postiz refuses to fetch private addresses ("Blocked IP"), so a YouTube post given its own
+    http://localhost:4007/uploads/... URL fails. Given only the path after /uploads (and an id that is not the real
+    media id, which would make Postiz swap the full URL back in), Postiz reads the file from its own disk. This relies
+    on Postiz internals (checked against the 2026-12-18 image), so it is used only where it is needed."""
+    if not is_loopback(base_url) or not is_loopback(media_path):
+        return None
+    path = urlparse(media_path).path
+    i = path.find("/uploads/")
+    return path[i + len("/uploads"):] if i != -1 else None
+
+
+def build_payload(rows: list[dict], media: dict, when_type: str, scheduled_at: str | None, base_url: str = "") -> dict:
     image = [{"id": media["id"], "path": media["path"]}]
+    local = local_media_path(base_url, media["path"])
+    local_image = [{"id": LOCAL_MEDIA_ID, "path": local}] if local else image
+
+    def image_for(r: dict) -> list[dict]:
+        return local_image if PLATFORM.get(r["provider"]) == "youtube" else image
+
     return {
         "type": "schedule" if when_type == "schedule" else "now",
         "date": scheduled_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),  # required, ignored for now
         "shortLink": False,
         "tags": [],
         "posts": [
-            {"integration": {"id": r["channel_id"]}, "value": [{"content": r["content"] or "", "image": image}],
+            {"integration": {"id": r["channel_id"]}, "value": [{"content": r["content"] or "", "image": image_for(r)}],
              "settings": json.loads(r["settings"] or "{}")}
             for r in rows
         ],
@@ -513,7 +536,7 @@ def run_batch(batch_id: str) -> None:
         media = client.upload(Path(r["path"]))
         if rows[0]["when_type"] == "schedule" and _schedule_passed(rows[0]["scheduled_at"]):
             raise _err("schedule_passed")
-        payload = build_payload(rows, media, rows[0]["when_type"], rows[0]["scheduled_at"])
+        payload = build_payload(rows, media, rows[0]["when_type"], rows[0]["scheduled_at"], base)
         # From here on the post may exist even if we never hear back: mark it, so a crash reads as unknown.
         claimed = db.execute(
             "UPDATE publishes SET phase='posting' WHERE batch_id=? AND status='sending' AND phase='queued'", (batch_id,))
