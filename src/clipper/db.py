@@ -46,6 +46,8 @@ MIGRATIONS = [
     CREATE INDEX IF NOT EXISTS idx_pub_cand ON publishes(candidate_id);
     CREATE INDEX IF NOT EXISTS idx_pub_batch ON publishes(batch_id);
     """,
+    # v3: the user's own recorded commentary, as JSON (see commentary.load)
+    "ALTER TABLE candidates ADD COLUMN commentary TEXT;",
 ]
 
 

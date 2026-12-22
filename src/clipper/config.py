@@ -22,7 +22,7 @@ DEFAULTS: dict = {
         "consented": [],  # providers the user agreed to send transcripts to
     },
     "asr": {"model": "large-v3-turbo", "device": "auto", "compute_type": "float16", "language": None},
-    "clips": {"min_s": 30, "target_s": 60, "max_s": 75, "count": 8},
+    "clips": {"min_s": 25, "target_s": 45, "max_s": 58, "count": 8, "under_60": True},
     "render": {"encoder": "auto", "cq": 21, "preset": "p5"},
     "publish": {
         "mode": "self",  # "self" (Postiz on this computer or your server) or "cloud" (Postiz Cloud)
@@ -38,6 +38,21 @@ DEFAULTS: dict = {
 }
 
 _lock = RLock()  # get_settings may write (migration) while update_settings holds the lock
+
+
+SHORT_MAX_S = 59.5  # finished length: YouTube blocks a Short over 60 s worldwide when it gets a copyright claim
+CLIP_MAX_S = 58.0  # leaves room for the pre-roll and post-roll added around the first and last word
+
+
+def clip_limits(settings: dict) -> dict:
+    """The clip settings to use when picking moments, held under a minute while `under_60` is on."""
+    c = dict(settings["clips"])
+    if c["under_60"] and c["max_s"] > CLIP_MAX_S:
+        c["max_s"] = CLIP_MAX_S
+        if c["target_s"] > CLIP_MAX_S:
+            c["target_s"] = 45
+        c["min_s"] = min(c["min_s"], c["target_s"])
+    return c
 
 
 def _merge(base: dict, patch: dict) -> dict:

@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { api, type Candidate, type Health, type Project, type Publish } from './api'
+import CommentaryPanel from './CommentaryPanel'
+import { SLOTS, tidy, type Lines } from './commentary'
 import CopyButton from './CopyButton'
 import Dashboard from './Dashboard'
 import { fmt, isActive, STAGE_LABEL } from './format'
+import { usePref } from './prefs'
 import PublishDialog from './PublishDialog'
 import { providerLabel } from './publishing'
 import SettingsDialog from './SettingsDialog'
@@ -14,15 +17,6 @@ const STEPS = [
   { key: 'highlights', label: 'Highlights' },
 ] as const
 const RUBRIC_LABEL: Record<string, string> = { hook: 'Hook', standalone: 'Stands alone', payoff: 'Payoff', interest: 'Interest', density: 'Tightness' }
-
-/** Preference kept in localStorage; storage can be blocked, so every access is guarded. */
-function usePref<T extends string>(key: string, initial: T, allowed: readonly T[]): [T, (v: T) => void] {
-  const [v, setV] = useState<T>(() => {
-    try { const s = localStorage.getItem(key) as T | null; return s && allowed.includes(s) ? s : initial } catch { return initial }
-  })
-  const set = (next: T) => { setV(next); try { localStorage.setItem(key, next) } catch { /* ignore */ } }
-  return [v, set]
-}
 
 function usePolling(fn: () => Promise<void>, ms: number) {
   useEffect(() => {
@@ -104,7 +98,7 @@ export default function App() {
         {!selected || missing ? (
           <Dashboard projects={projects} health={health} onOpen={setSelected} onError={setError} onSettings={() => setShowSettings(true)} />
         ) : current ? (
-          <ProjectView key={current.id} p={current} guard={guard} onDeleted={() => setSelected(null)}
+          <ProjectView key={current.id} p={current} guard={guard} under60={health?.settings.clips.under_60 ?? false} onDeleted={() => setSelected(null)}
             publishFor={publishFor} onPublishClose={() => setPublishFor(null)}
             onPublish={(cid) => { if (health?.publish.ready) setPublishFor(cid); else { setSetupFor(cid); setShowSettings(true) } }} />
         ) : (
@@ -139,7 +133,7 @@ type Sort = 'rank' | 'time'
 type Guard = (f: () => Promise<unknown>) => Promise<void>
 type PublishProps = { publishFor: string | null; onPublish: (cid: string) => void; onPublishClose: () => void }
 
-function ProjectView({ p, guard, onDeleted, publishFor, onPublish, onPublishClose }: { p: Project; guard: Guard; onDeleted: () => void } & PublishProps) {
+function ProjectView({ p, guard, under60, onDeleted, publishFor, onPublish, onPublishClose }: { p: Project; guard: Guard; under60: boolean; onDeleted: () => void } & PublishProps) {
   const running = isActive(p)
   const cands = p.candidates ?? []
   const anyDone = cands.some((c) => c.latest_render?.status === 'done')
@@ -151,7 +145,7 @@ function ProjectView({ p, guard, onDeleted, publishFor, onPublish, onPublishClos
   const shown = (hideSkipped ? cands.filter((c) => c.state !== 'rejected') : [...cands])
     .sort(sort === 'time' ? (x, y) => x.start_s - y.start_s : (x, y) => x.rank - y.rank)
   const rerun = (from?: string) => {
-    if (cands.length && !confirm('Re-running replaces all clips. Your edits and rendered videos for them will be deleted. Continue?')) return
+    if (cands.length && !confirm('Re-running replaces all clips. Your edits, voice recordings and rendered videos for them will be deleted. Continue?')) return
     guard(() => api.retry(p.id, from))
   }
 
@@ -202,7 +196,7 @@ function ProjectView({ p, guard, onDeleted, publishFor, onPublish, onPublishClos
             <span className="count" role="status">{shown.length} of {cands.length} shown</span>
           </div>
           <div className={`cands ${view}`}>
-            {shown.map((c) => <CandidateCard key={`${c.id}:${c.start_s}:${c.end_s}:${c.title}`} c={c} view={view} guard={guard}
+            {shown.map((c) => <CandidateCard key={`${c.id}:${c.start_s}:${c.end_s}:${c.title}`} c={c} view={view} guard={guard} under60={under60}
               publishing={publishFor === c.id} onPublish={() => onPublish(c.id)} onPublishClose={onPublishClose} />)}
           </div>
         </>
@@ -228,9 +222,9 @@ function RubricBars({ rub }: { rub: Record<string, number> }) {
   )
 }
 
-type CardProps = { c: Candidate; view: View; guard: Guard; publishing: boolean; onPublish: () => void; onPublishClose: () => void }
+type CardProps = { c: Candidate; view: View; guard: Guard; under60: boolean; publishing: boolean; onPublish: () => void; onPublishClose: () => void }
 
-function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }: CardProps) {
+function CandidateCard({ c, view, guard, under60, publishing, onPublish, onPublishClose }: CardProps) {
   // Local edits are reset by remounting (see the `key` passed from the parent) rather than an effect:
   // React is the "external system" owner of start_s/end_s/title here, so syncing them in should just be initial state.
   const [start, setStart] = useState(c.start_s)
@@ -238,12 +232,25 @@ function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }
   const [title, setTitle] = useState(c.title)
   const [style, setStyle] = useState('pop')
   const [captions, setCaptions] = useState(true)
-  const dirty = start !== c.start_s || end !== c.end_s || title !== c.title
+  const [hook, setHook] = useState(c.hook ?? '')
+  const [showHook, setShowHook] = useState(true)
+  const [useVoice, setUseVoice] = useState(true)
+  const saved = c.commentary
+  const [lines, setLines] = useState<Lines>({ intro: saved.lines.intro.text, context: saved.lines.context.text, verdict: saved.lines.verdict.text })
+  const [pauseAt, setPauseAt] = useState<number | null>(saved.at_s)
+  const commentaryDirty = pauseAt !== saved.at_s || SLOTS.some((k) => tidy(lines[k]) !== saved.lines[k].text)
+  const dirty = start !== c.start_s || end !== c.end_s || title !== c.title || hook !== (c.hook ?? '') || commentaryDirty
+  const save = () => guard(() => api.patchCandidate(c.id, { start_s: start, end_s: end, title, hook, commentary: { at_s: pauseAt, lines } }))
+  const recorded = SLOTS.filter((k) => saved.lines[k].file)
+  // Matches the server: each recorded line is followed by a short breath.
+  const total = end - start + (useVoice ? recorded.reduce((t, k) => t + saved.lines[k].dur + 0.25, 0) : 0)
+  const tooLong = under60 && total > 59.5
+  const render = () => guard(() => api.render(c.id, { style, captions, hook: showHook, voice: useVoice }))
   const r = c.latest_render
   const busy = r?.status === 'queued' || r?.status === 'running'
-  // Publishing uses the newest finished render; it is stale when the clip was trimmed after it was made.
+  // Publishing uses the newest finished render; it is stale when the clip, its hook or its commentary changed since.
   const done = c.renders.find((x) => x.status === 'done') ?? null
-  const stale = !!done && (Math.abs(done.start_s - c.start_s) > 0.01 || Math.abs(done.end_s - c.end_s) > 0.01)
+  const stale = !!done && done.stale
   const publishBlock = !done ? 'Render this clip to publish it.' : dirty ? 'Save your edits before publishing.' : null
   const rub = c.scores.rubric
   const pct = Math.round(c.final_score * 100)
@@ -255,14 +262,16 @@ function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }
   const details = (
     <>
       {c.why && <p className="why">{c.why}</p>}
-      {c.hook && <p className="hook">“{c.hook}”</p>}
+      <label>On-screen hook
+        <input value={hook} maxLength={90} placeholder="Shown at the top for the first 3 seconds" onChange={(e) => setHook(e.target.value)} />
+      </label>
       {rub && <RubricBars rub={rub} />}
       {c.scores.note && <small>Judge: {c.scores.note}</small>}
       <div className="times">
         <label>Start (s)<input type="number" step="0.1" value={start} onChange={(e) => setStart(+e.target.value)} /></label>
         <label>End (s)<input type="number" step="0.1" value={end} onChange={(e) => setEnd(+e.target.value)} /></label>
-        {dirty && <button className="ghost" onClick={() => guard(() => api.patchCandidate(c.id, { start_s: start, end_s: end, title }))}>Save changes</button>}
       </div>
+      <CommentaryPanel c={c} lines={lines} pauseAt={pauseAt} start={start} end={end} guard={guard} onLines={setLines} onPauseAt={setPauseAt} />
       <details><summary>Source preview and trim check</summary><video key={src} src={src} controls preload="metadata" /></details>
       <details open={view === 'list'}><summary>Publish copy</summary>
         <div className="copyblocks">
@@ -306,12 +315,16 @@ function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }
             <div className="renderrow">
               <select aria-label="Caption style" value={style} onChange={(e) => setStyle(e.target.value)}><option value="pop">Pop captions</option><option value="clean">Clean captions</option><option value="boxed">Boxed captions</option></select>
               <label className="check"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} /><span>Captions</span></label>
-              <button className={done ? 'ghost' : ''} disabled={busy || dirty} onClick={() => guard(() => api.render(c.id, style, captions))}>{r?.status === 'done' ? 'Re-render' : 'Render'}</button>
+              <label className="check"><input type="checkbox" checked={showHook && !!hook.trim()} disabled={!hook.trim()} onChange={(e) => setShowHook(e.target.checked)} /><span>Hook</span></label>
+              {recorded.length > 0 && <label className="check"><input type="checkbox" checked={useVoice} onChange={(e) => setUseVoice(e.target.checked)} /><span>My commentary</span></label>}
+              <button className={done ? 'ghost' : ''} disabled={busy || dirty || tooLong} onClick={render}>{r?.status === 'done' ? 'Re-render' : 'Render'}</button>
               {r?.status === 'done' && <a className="btn ghost" href={`/api/renders/${r.id}/file?download=true`}>Download</a>}
               <button type="button" className={done ? '' : 'ghost'} disabled={!!publishBlock} aria-describedby={publishBlock ? `pubwhy-${c.id}` : undefined} onClick={onPublish}>Publish…</button>
               <button className="ghost" onClick={() => guard(() => api.patchCandidate(c.id, { state: skipped ? 'proposed' : 'rejected' }))}>{skipped ? 'Restore' : 'Skip'}</button>
             </div>
-            {dirty && <small>Save your edits before rendering.</small>}
+            {dirty && <div className="saverow"><button type="button" onClick={save}>Save changes</button><small>Save your edits before rendering.</small></div>}
+            {recorded.length > 0 && <small>Finished length: {total.toFixed(1)} s{useVoice ? ' with your commentary' : ''}.</small>}
+            {tooLong && <p className="msg warn" role="status">This Short would be {total.toFixed(1)} seconds. Trim the clip{useVoice && recorded.length > 0 ? ' or shorten your commentary' : ''} to get under 60.</p>}
             {publishBlock && <small id={`pubwhy-${c.id}`}>{publishBlock}</small>}
             {c.publishes.length > 0 && (
               <ul className="pubchips" aria-label="Publishing">
@@ -323,7 +336,7 @@ function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }
       </article>
       {publishing && done && (
         <PublishDialog c={c} render={done} stale={stale} onClose={onPublishClose} onSent={() => guard(async () => {})}
-          onRerender={() => guard(() => api.render(c.id, style, captions))} />
+          onRerender={render} />
       )}
     </section>
   )

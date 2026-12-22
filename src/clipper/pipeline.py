@@ -11,7 +11,7 @@ import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from . import asr, config, db, highlights, ingest, llm, media, publish, render, transcript
+from . import asr, commentary, config, db, highlights, ingest, llm, media, publish, render, transcript
 
 STAGES = ["ingest", "audio", "asr", "highlights"]
 _cancel: set[str] = set()
@@ -142,7 +142,7 @@ def run(pid: str, force_from: str | None = None) -> None:
         # --- highlights
         stage = "highlights"
         model = llm.get_model(settings)
-        cfg = settings["clips"]
+        cfg = config.clip_limits(settings)
         log(f"finding highlights with {model.name} over {len(sents)} sentences")
         found = highlights.propose(model, sents, t["words"], pr.duration, cfg, log, lambda f: (check(), _set(pid, "highlights", 0.65 + 0.2 * f)))
         check()
@@ -158,6 +158,7 @@ def run(pid: str, force_from: str | None = None) -> None:
         check()
         old = db.query("SELECT r.path FROM renders r JOIN candidates c ON c.id=r.candidate_id WHERE c.project_id=? AND r.path IS NOT NULL", (pid,))
         db.replace_candidates(pid, chosen)
+        shutil.rmtree(pdir / "voice", ignore_errors=True)  # recordings belong to the replaced clips
         for r in old:  # their rows are gone with the old candidates
             try:
                 Path(r["path"]).unlink(missing_ok=True)
@@ -194,11 +195,13 @@ def new_render(candidate_id: str, *, start_s: float | None = None, end_s: float 
     c = db.one("SELECT * FROM candidates WHERE id=?", (candidate_id,))
     if not c:
         raise KeyError(candidate_id)
+    # The hook and the recordings are copied into the render, so later edits don't change a queued one.
+    options = {"hook": True, "voice": True} | (options or {}) | {"hook_text": c["hook"] or "", "commentary": commentary.load(c["commentary"])}
     rid = db.new_id()
     db.execute(
         "INSERT INTO renders(id,candidate_id,status,start_s,end_s,options,created_at) VALUES (?,?,?,?,?,?,?)",
         (rid, candidate_id, "queued", start_s if start_s is not None else c["start_s"], end_s if end_s is not None else c["end_s"],
-         json.dumps(options or {}), db.now()),
+         json.dumps(options, ensure_ascii=False), db.now()),
     )
     _render_pool.submit(render.render_job, rid)
     return rid
