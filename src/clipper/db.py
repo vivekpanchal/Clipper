@@ -32,6 +32,20 @@ MIGRATIONS = [
         level TEXT NOT NULL, message TEXT NOT NULL);
     CREATE INDEX idx_events_project ON events(project_id, id);
     """,
+    # v2: publishing through Postiz. A new table only; existing rows are untouched.
+    # candidate_id is SET NULL (not CASCADE) so a highlights rerun or a deleted project never erases what was sent to
+    # a real social account. base_url is the Postiz address captured when the post was queued. phase is 'queued' until
+    # the job sends POST /posts ('posting'), so a crash or a lost answer after that point is reported as unknown.
+    """
+    CREATE TABLE IF NOT EXISTS publishes(
+        id TEXT PRIMARY KEY, candidate_id TEXT REFERENCES candidates(id) ON DELETE SET NULL, project_id TEXT,
+        render_id TEXT, batch_id TEXT NOT NULL, base_url TEXT, channel_id TEXT NOT NULL, channel_name TEXT, provider TEXT,
+        status TEXT NOT NULL, phase TEXT NOT NULL DEFAULT 'queued', when_type TEXT NOT NULL DEFAULT 'now', scheduled_at TEXT,
+        visibility TEXT, content TEXT, settings TEXT, post_id TEXT, url TEXT, error TEXT, created_at TEXT NOT NULL,
+        finished_at TEXT);
+    CREATE INDEX IF NOT EXISTS idx_pub_cand ON publishes(candidate_id);
+    CREATE INDEX IF NOT EXISTS idx_pub_batch ON publishes(batch_id);
+    """,
 ]
 
 
@@ -79,11 +93,13 @@ def one(sql: str, args: tuple = ()) -> dict | None:
     return rows[0] if rows else None
 
 
-def execute(sql: str, args: tuple = ()) -> None:
+def execute(sql: str, args: tuple = ()) -> int:
+    """Run one statement and commit; returns the number of rows changed."""
     conn = connect()
     try:
-        conn.execute(sql, args)
+        n = conn.execute(sql, args).rowcount
         conn.commit()
+        return n
     finally:
         conn.close()
 

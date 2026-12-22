@@ -302,3 +302,42 @@ label.inline select { inline-size: auto; }
 .copytext { white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; background: var(--panel2); padding: 10px 12px; border-radius: 10px; font-size: .875rem; margin-block-start: 4px; }
 @media (pointer: coarse) { .copy-button, .seg button { min-block-size: 44px; } }
 @media (prefers-reduced-motion: reduce) { .tip { transition: none; } }
+
+/* publishing: settings accounts list, publish dialog, status chips */
+.chanlist { list-style: none; margin: 12px 0 0; padding: 0; display: grid; gap: 6px; }
+.chanlist li { display: grid; grid-template-columns: 28px minmax(0, 1fr) auto; align-items: center; gap: 10px; font-size: .875rem; }
+.chanlist li.dim { opacity: .55; }
+.pinit { inline-size: 28px; block-size: 28px; border-radius: 50%; display: grid; place-items: center; background: var(--panel2); font-weight: 700; font-size: .8125rem; }
+.cname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-inline-size: 0; }
+.cplat { color: var(--muted); font-size: .8125rem; }
+.chanactions { margin-block-start: 10px; flex-wrap: wrap; }
+.chanactions a, .hint a { color: var(--accent); }
+dialog.pubdialog { inline-size: min(640px, 94vw); }
+/* header and footer stay put; only the body scrolls, so Publish is always on screen */
+dialog.pubdialog[open] { display: flex; flex-direction: column; overflow: hidden; }
+.pubdialog .panel { display: flex; flex-direction: column; flex: 1 1 auto; min-block-size: 0; padding: 0; gap: 0; }
+.pubdialog .dhead { padding: 22px 22px 0; margin: 0; }
+.pubbody { flex: 1 1 auto; min-block-size: 0; overflow-y: auto; overscroll-behavior: contain; padding: 4px 22px 12px; display: grid; gap: 4px; }
+.pubdialog .dfoot { position: static; margin: 0; padding: 12px 22px; flex: none; }
+.pill.public { color: var(--warn); flex: none; text-transform: none; }
+.chgroup { margin-block-start: 8px; }
+.check.chan { align-items: center; min-inline-size: 0; margin: 6px 0; }
+.check.chan .cname { flex: 0 1 auto; }
+.check.chan .hint { margin: 0 0 0 auto; flex: none; }
+.whenrow { display: flex; gap: 18px; flex-wrap: wrap; }
+.whenrow .check { margin: 10px 0 0; }
+textarea { padding-block: 8px; resize: vertical; margin-top: 4px; }
+.pubopts { margin-block-start: 10px; }
+.pubopts summary small { margin-inline-start: 8px; }
+.banner.warn { background: color-mix(in srgb, var(--warn) 12%, var(--panel)); border: 1px solid var(--warn); display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.msg.warn { color: var(--warn); }
+.pubchips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.pubchip {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-inline-size: 100%; min-inline-size: 0;
+  padding: 3px 10px; border-radius: 99px; border: 1px solid currentColor; font-size: .8125rem; overflow-wrap: anywhere;
+}
+.pubchip .pubwho { color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-inline-size: 22ch; }
+.pubchip.accent { color: var(--accent); } .pubchip.muted { color: var(--muted); } .pubchip.ok { color: var(--ok); } .pubchip.bad { color: var(--bad); border-radius: 12px; }
+.pubchip.warn { color: var(--warn); border-radius: 12px; }
+.pubconfirm { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pubchip button { min-block-size: 28px; padding: 0 10px; font-size: .8125rem; }

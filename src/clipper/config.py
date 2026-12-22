@@ -24,6 +24,17 @@ DEFAULTS: dict = {
     "asr": {"model": "large-v3-turbo", "device": "auto", "compute_type": "float16", "language": None},
     "clips": {"min_s": 30, "target_s": 60, "max_s": 75, "count": 8},
     "render": {"encoder": "auto", "cq": 21, "preset": "p5"},
+    "publish": {
+        "mode": "self",  # "self" (Postiz on this computer or your server) or "cloud" (Postiz Cloud)
+        "base_url": "http://localhost:4007/api/public/v1",  # the self-hosted address; cloud always uses publish.CLOUD_URL
+        "consented": False,  # the user agreed that videos and captions are uploaded to Postiz
+        "defaults": {
+            "youtube": {"visibility": "private", "made_for_kids": False},
+            "tiktok": {"privacy": "SELF_ONLY", "method": "UPLOAD"},
+            "instagram": {"post_type": "post"},  # "post" is a Reel for a single video
+        },
+        "last_channels": [],
+    },
 }
 
 _lock = RLock()  # get_settings may write (migration) while update_settings holds the lock

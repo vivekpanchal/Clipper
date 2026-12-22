@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, type Health, type LlmModels, type Preset, type Settings } from './api'
+import { api, type Channel, type Health, type LlmModels, type Preset, type PublishSettings, type Settings } from './api'
+import {
+  appUrl, CLOUD_URL, effectiveUrl, hostOf as postizHost, KEY_HELP, METHOD_LABEL, normalizeSelfUrl, POST_TYPE_LABEL, PRIVACY_LABEL,
+  providerLabel, sameUrl as samePostizUrl, SIGNUP, VISIBILITY_LABEL,
+} from './publishing'
 
 const OTHER = '__other__'
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]', '0.0.0.0']
@@ -77,7 +81,235 @@ function YoutubeSignIn() {
   )
 }
 
-export default function SettingsDialog({ health, onClose }: { health: Health; onClose: () => void }) {
+
+type PublishingProps = {
+  value: PublishSettings
+  onChange: (patch: Partial<PublishSettings>) => void
+  setup: boolean
+  onConnected: () => void
+}
+
+/** Settings > Publishing: Postiz address, key, connection test, connected accounts and per-platform defaults. */
+function Publishing({ value: p, onChange, setup, onConnected }: PublishingProps) {
+  const box = useRef<HTMLFieldSetElement>(null)
+  const keyInput = useRef<HTMLInputElement>(null)
+  const [saved, setSaved] = useState<{ saved: boolean; base_url: string | null } | null>(null)
+  const [apiKey, setApiKey] = useState('')
+  const [replacing, setReplacing] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [test, setTest] = useState<{ kind: 'ok' | 'error' | ''; text: string } | null>(null)
+  const [channels, setChannels] = useState<Channel[] | null>(null)
+  const base = effectiveUrl(p)
+  const keyHere = !!saved?.saved && !!saved.base_url && !!base && samePostizUrl(saved.base_url, base)
+  const keyElsewhere = !!saved?.saved && !keyHere
+  const pasted = apiKey.trim()
+  const showInput = !keyHere || replacing
+
+  useEffect(() => { api.publishKey().then(setSaved).catch(() => setSaved({ saved: false, base_url: null })) }, [])
+  useEffect(() => {
+    if (!setup) return
+    box.current?.scrollIntoView({ block: 'start' })
+    keyInput.current?.focus()
+  }, [setup, saved])
+
+  const listChannels = async (url: string, announce: boolean) => {
+    const r = await api.testPublish(url)
+    if (!r.ok) { setChannels(null); setTest({ kind: 'error', text: r.error?.message ?? 'The test failed.' }); return false }
+    setChannels(r.channels)
+    if (announce) {
+      setTest(r.channels.length
+        ? { kind: 'ok', text: `Connected. ${r.channels.length} ${r.channels.length === 1 ? 'account' : 'accounts'} found.` }
+        : { kind: 'error', text: 'Connected, but no accounts are linked in Postiz yet. Connect them in Postiz, then press Refresh.' })
+    }
+    return r.channels.length > 0
+  }
+
+  // Accounts are listed when the dialog opens, if a key is saved for this address.
+  const listedFor = useRef<string | null>(null)
+  useEffect(() => {
+    if (!keyHere || !base || listedFor.current === base) return
+    listedFor.current = base
+    listChannels(base, false).catch(() => {})
+  }, [keyHere, base])
+
+  const storeKey = async (): Promise<boolean> => {
+    if (!pasted) return true
+    if (!base) { setTest({ kind: 'error', text: "That isn't a web address. Example: https://postiz.example.com" }); return false }
+    try {
+      await api.savePublishKey(pasted, base)
+      setSaved({ saved: true, base_url: base })
+      setApiKey('')
+      setReplacing(false)
+      return true
+    } catch (e) {
+      setTest({ kind: 'error', text: `Could not save the key: ${(e as Error).message}` })
+      return false
+    }
+  }
+
+  const runTest = async () => {
+    if (!base) { setTest({ kind: 'error', text: "That isn't a web address. Example: https://postiz.example.com" }); return }
+    setBusy(true)
+    setTest({ kind: '', text: 'Testing…' })
+    try {
+      if (!(await storeKey())) return
+      const ok = await listChannels(base, true)
+      if (ok && setup) {
+        if (!p.consented) { setTest({ kind: 'error', text: 'Tick the box in Settings > Publishing to allow uploads to Postiz.' }); return }
+        onConnected()
+      }
+    } catch (e) {
+      setTest({ kind: 'error', text: (e as Error).message })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const removeKey = async () => {
+    setBusy(true)
+    try {
+      await api.removePublishKey()
+      setSaved({ saved: false, base_url: null })
+      setChannels(null)
+      setTest(null)
+      listedFor.current = null
+    } catch (e) {
+      setTest({ kind: 'error', text: `Could not remove the key: ${(e as Error).message}` })
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const d = p.defaults
+  const setDefaults = <K extends keyof PublishSettings['defaults']>(k: K, patch: Partial<PublishSettings['defaults'][K]>) =>
+    onChange({ defaults: { ...d, [k]: { ...d[k], ...patch } } })
+
+  return (
+    <fieldset ref={box} id="settings-publishing">
+      <legend>Publishing</legend>
+      {setup && (
+        <p className="hint">
+          Postiz posts your clips to TikTok, YouTube, Instagram and Facebook. <a href={SIGNUP} target="_blank" rel="noreferrer">Sign up or self-host it free.</a>
+        </p>
+      )}
+      <label>Postiz
+        <select value={p.mode} onChange={(e) => { setTest(null); onChange({ mode: e.target.value as PublishSettings['mode'] }) }}>
+          <option value="self">Self-hosted</option>
+          <option value="cloud">Postiz Cloud</option>
+        </select>
+      </label>
+      {p.mode === 'cloud' ? (
+        <div className="field">
+          <span className="flabel">Postiz address</span>
+          <span className="rotext">{CLOUD_URL}</span>
+        </div>
+      ) : (
+        <label>Postiz address
+          <input value={p.base_url} spellCheck={false} placeholder="https://postiz.example.com" aria-invalid={!base && p.base_url.trim() !== ''}
+            onChange={(e) => { setTest(null); onChange({ base_url: e.target.value }) }}
+            onBlur={() => { const n = normalizeSelfUrl(p.base_url); if (n && n !== p.base_url) onChange({ base_url: n }) }} />
+        </label>
+      )}
+      {p.mode === 'self' && <p className="hint">Postiz running in Docker on this computer is at http://localhost:4007.</p>}
+      {p.mode === 'self' && !base && p.base_url.trim() !== '' && <p className="hint warn" role="alert">That isn't a web address. Example: https://postiz.example.com</p>}
+
+      <div className="field">
+        {!showInput ? (
+          <>
+            <span className="flabel">API key</span>
+            <div className="keyrow">
+              <span className="keysaved">Key saved</span>
+              <button type="button" className="ghost" disabled={busy} onClick={() => { setReplacing(true); setTest(null) }}>Replace</button>
+              <button type="button" className="ghost danger" disabled={busy} onClick={removeKey}>Remove</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <label htmlFor="postiz-key" className="flabel">API key</label>
+            <div className="keyrow">
+              <input id="postiz-key" ref={keyInput} type="password" autoComplete="off" spellCheck={false} value={apiKey}
+                onChange={(e) => { setTest(null); setApiKey(e.target.value) }} placeholder="Paste your Postiz key" />
+              <button type="button" className="ghost" disabled={!pasted || busy} onClick={() => { setTest(null); storeKey() }}>Save key</button>
+              {replacing && <button type="button" className="ghost" onClick={() => { setReplacing(false); setApiKey('') }}>Cancel</button>}
+              {keyElsewhere && !replacing && <button type="button" className="ghost danger" disabled={busy} onClick={removeKey}>Remove</button>}
+            </div>
+          </>
+        )}
+        <small>
+          Stored in your system's credential store, and only sent to the Postiz address it was saved with.{' '}
+          <a href={KEY_HELP} target="_blank" rel="noreferrer">Where do I find my API key?</a>
+        </small>
+        {keyElsewhere && saved?.base_url && (
+          <p className="hint warn">Your saved key is for {postizHost(saved.base_url)}. Save a key for this address.</p>
+        )}
+      </div>
+
+      <div className="testrow">
+        <button type="button" className="ghost" onClick={runTest} disabled={busy || !base || (!keyHere && !pasted)}>Test connection</button>
+        <span role="status" className={`msg ${test?.kind ?? ''}`}>{test?.text ?? ''}</span>
+      </div>
+
+      {channels && channels.length > 0 && (
+        <>
+          <ul className="chanlist" aria-label="Connected accounts">
+            {channels.map((c) => (
+              <li key={c.id} className={c.disabled || !c.supported ? 'dim' : ''}>
+                <span className="pinit" aria-hidden="true">{providerLabel(c.provider).slice(0, 1).toUpperCase()}</span>
+                <span className="cname" title={c.name}>{c.name}</span>
+                <span className="cplat">{providerLabel(c.provider)}{c.disabled ? ' · Disabled in Postiz' : !c.supported ? ' · Not supported yet' : ''}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {keyHere && base && (
+        <div className="keyrow chanactions">
+          <button type="button" className="ghost" disabled={busy} onClick={() => { setTest(null); listChannels(base, true).catch((e) => setTest({ kind: 'error', text: (e as Error).message })) }}>Refresh</button>
+          <a href={appUrl(p)} target="_blank" rel="noreferrer">Connect more accounts in Postiz</a>
+        </div>
+      )}
+
+      <div className="row2">
+        <label>YouTube visibility
+          <select value={d.youtube.visibility} onChange={(e) => setDefaults('youtube', { visibility: e.target.value as PublishSettings['defaults']['youtube']['visibility'] })}>
+            {Object.entries(VISIBILITY_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+        <label>Made for kids
+          <select value={d.youtube.made_for_kids ? 'yes' : 'no'} onChange={(e) => setDefaults('youtube', { made_for_kids: e.target.value === 'yes' })}>
+            <option value="no">No</option>
+            <option value="yes">Yes</option>
+          </select>
+        </label>
+        <label>TikTok privacy
+          <select value={d.tiktok.privacy} onChange={(e) => setDefaults('tiktok', { privacy: e.target.value as PublishSettings['defaults']['tiktok']['privacy'] })}>
+            {Object.entries(PRIVACY_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+        <label>TikTok method
+          <select value={d.tiktok.method} onChange={(e) => setDefaults('tiktok', { method: e.target.value as PublishSettings['defaults']['tiktok']['method'] })}>
+            {Object.entries(METHOD_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+        <label>Instagram
+          <select value={d.instagram.post_type} onChange={(e) => setDefaults('instagram', { post_type: e.target.value as PublishSettings['defaults']['instagram']['post_type'] })}>
+            {Object.entries(POST_TYPE_LABEL).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+          </select>
+        </label>
+      </div>
+      <p className="hint">Facebook posts go to Pages.</p>
+
+      <label className="check consent">
+        <input type="checkbox" checked={p.consented} onChange={(e) => onChange({ consented: e.target.checked })} />
+        <span>Videos and captions are uploaded to Postiz, which posts them for you. I understand.</span>
+      </label>
+    </fieldset>
+  )
+}
+
+type DialogProps = { health: Health; onClose: () => void; focus?: 'publish'; onPublishReady?: () => void }
+
+export default function SettingsDialog({ health, onClose, focus, onPublishReady }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null)
   // A snapshot of the opening settings, taken once: state (not a ref), since `dirty` reads it during render.
   const [initial] = useState<string>(() => JSON.stringify(health.settings))
@@ -204,25 +436,41 @@ export default function SettingsDialog({ health, onClose }: { health: Health; on
     }
   }
 
-  const problem = validate({ ...s, llm: { ...s.llm, model } })
+  const problem = validate({ ...s, llm: { ...s.llm, model } }) ?? (effectiveUrl(s.publish) ? null : 'Enter your Postiz address, for example http://localhost:4007.')
   const dirty = JSON.stringify(s) !== initial || pasted !== ''
   const blocker = problem ?? (needsConsent && !consented ? `Confirm that transcripts may be sent to ${provider === 'custom' ? hostOf(baseUrl) : label}.` : keyMissing ? `Add your ${label} API key.` : null)
 
   const close = () => ref.current?.close()
-  const save = async () => {
-    if (blocker) { setMsg({ kind: 'error', text: blocker }); return }
+  const save = async (): Promise<boolean> => {
+    if (blocker) { setMsg({ kind: 'error', text: blocker }); return false }
     setSaving(true)
     try {
-      if (!(await storeKey())) return
+      if (!(await storeKey())) return false
       const out = structuredClone(s)
       if (!editableUrl) out.llm.base_url = baseUrl
       out.llm.model = model.trim()
+      if (out.publish.mode === 'self') out.publish.base_url = normalizeSelfUrl(out.publish.base_url) ?? out.publish.base_url
       await api.saveSettings(out)
       close()
+      return true
     } catch (e) {
       setMsg({ kind: 'error', text: `Could not save: ${(e as Error).message}` })
+      return false
     } finally {
       setSaving(false)
+    }
+  }
+
+  const publishConnected = async () => {
+    if (!blocker) { if (await save()) onPublishReady?.(); return }
+    try {
+      // Only the publishing part is saved here, so an unfinished change elsewhere cannot block publishing.
+      const out = { ...s.publish, base_url: s.publish.mode === 'self' ? (normalizeSelfUrl(s.publish.base_url) ?? s.publish.base_url) : s.publish.base_url }
+      await api.saveSettings({ publish: out })
+      close()
+      onPublishReady?.()
+    } catch (e) {
+      setMsg({ kind: 'error', text: `Could not save: ${(e as Error).message}` })
     }
   }
 
@@ -252,7 +500,7 @@ export default function SettingsDialog({ health, onClose }: { health: Health; on
           <legend>Language model</legend>
           <p className="hint">Picks the highlights and writes titles. Local models keep everything on this computer.</p>
           <label>Provider
-            <select autoFocus value={provider} onChange={(e) => pickProvider(e.target.value)} disabled={!presets.length}>
+            <select autoFocus={focus !== 'publish'} value={provider} onChange={(e) => pickProvider(e.target.value)} disabled={!presets.length}>
               {!preset && <option value={provider}>{provider}</option>}
               {presets.map((p) => <option key={p.id} value={p.id}>{p.local ? `${p.label} (on this computer)` : p.label}</option>)}
             </select>
@@ -376,6 +624,8 @@ export default function SettingsDialog({ health, onClose }: { health: Health; on
             <label>How many<input type="number" min={1} max={20} value={s.clips.count} onChange={(e) => set('clips', { count: +e.target.value })} /></label>
           </div>
         </fieldset>
+
+        <Publishing value={s.publish} onChange={(patch) => set('publish', patch)} setup={focus === 'publish'} onConnected={publishConnected} />
 
         <YoutubeSignIn />
 

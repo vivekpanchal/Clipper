@@ -7,14 +7,15 @@ import shutil
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
-from . import config, db, ingest, llm, media, pipeline, render
+from . import config, db, ingest, llm, media, pipeline, publish, render
 
 UI_DIST = config.ROOT / "ui" / "dist"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -90,6 +91,7 @@ def _cand_view(c: dict) -> dict:
     r = db.query("SELECT id,status,error,path,start_s,end_s,created_at FROM renders WHERE candidate_id=? ORDER BY created_at DESC, rowid DESC", (c["id"],))
     c["renders"] = r
     c["latest_render"] = r[0] if r else None
+    c["publishes"] = publish.latest_per_channel(c["id"])
     return c
 
 
@@ -111,7 +113,7 @@ def health():
         ff = True
     except media.MediaError:
         enc, ff = None, False
-    return {"ffmpeg": ff, "encoder": enc, "llm": llm.health(s), "settings": s, "free_gb": round(shutil.disk_usage(config.DATA if config.DATA.exists() else config.ROOT).free / 1e9, 1)}
+    return {"ffmpeg": ff, "encoder": enc, "llm": llm.health(s), "settings": s, "publish": {"ready": publish.ready(s["publish"])}, "free_gb": round(shutil.disk_usage(config.DATA if config.DATA.exists() else config.ROOT).free / 1e9, 1)}
 
 
 @app.get("/api/settings")
@@ -123,6 +125,7 @@ def get_settings():
 def put_settings(patch: dict):
     _check_settings(patch, config.DEFAULTS, "")
     _check_llm(patch)
+    _check_publish(patch)
     merged = config._merge(config.get_settings(), patch)
     c = merged["clips"]
     if not (0 < c["min_s"] <= c["target_s"] <= c["max_s"] <= 180) or not (1 <= c["count"] <= 50):
@@ -138,6 +141,35 @@ def _check_llm(patch: dict) -> None:
         raise HTTPException(400, f"Unknown provider: {lp['provider']}")
     if "consented" in lp and not all(c in llm.PRESET_IDS for c in lp["consented"]):
         raise HTTPException(400, "Setting llm.consented must list provider ids")
+
+
+def _check_options(opts: dict, prefix: str) -> None:
+    """Per-platform publish options: {youtube:{visibility,made_for_kids}, tiktok:{privacy,method}, instagram:{post_type}}."""
+    yt, tt, ig = opts.get("youtube", {}), opts.get("tiktok", {}), opts.get("instagram", {})
+    if "visibility" in yt and yt["visibility"] not in publish.YT_VISIBILITY:
+        raise HTTPException(400, f"{prefix}youtube.visibility must be one of {', '.join(publish.YT_VISIBILITY)}")
+    if "privacy" in tt and tt["privacy"] not in publish.TT_PRIVACY:
+        raise HTTPException(400, f"{prefix}tiktok.privacy must be one of {', '.join(publish.TT_PRIVACY)}")
+    if "method" in tt and tt["method"] not in publish.TT_METHOD:
+        raise HTTPException(400, f"{prefix}tiktok.method must be one of {', '.join(publish.TT_METHOD)}")
+    if "post_type" in ig and ig["post_type"] not in publish.IG_POST_TYPE:
+        raise HTTPException(400, f"{prefix}instagram.post_type must be one of {', '.join(publish.IG_POST_TYPE)}")
+
+
+def _check_publish(patch: dict) -> None:
+    pp = patch.get("publish")
+    if not isinstance(pp, dict):
+        return
+    if "mode" in pp and pp["mode"] not in ("self", "cloud"):
+        raise HTTPException(400, "Setting publish.mode must be 'self' or 'cloud'")
+    if "base_url" in pp:
+        try:
+            pp["base_url"] = publish.normalize_self_url(pp["base_url"])
+        except publish.PublishError as e:
+            raise HTTPException(400, str(e)) from e
+    if "last_channels" in pp and not all(isinstance(c, str) for c in pp["last_channels"]):
+        raise HTTPException(400, "Setting publish.last_channels must list channel ids")
+    _check_options(pp.get("defaults", {}), "Setting publish.defaults.")
 
 
 def _check_settings(patch: dict, defaults: dict, prefix: str) -> None:
@@ -243,6 +275,209 @@ def llm_test(request: Request, body: LLMTest):
     _same_site_only(request)
     _preset_or_400(body.provider)
     return llm.test_connection(body.provider, body.base_url, body.model, num_ctx=config.get_settings()["llm"]["num_ctx"])
+
+
+# ---------- publishing through Postiz
+class PostizKey(BaseModel):
+    key: str = Field(min_length=1)
+    base_url: str | None = Field(default=None, description="The API address the key is for; defaults to the saved one")
+
+
+class PostizTest(BaseModel):
+    base_url: str
+
+
+class PublishWhen(BaseModel):
+    type: str = Field(pattern="^(now|schedule)$")
+    at: str | None = Field(default=None, description="UTC ISO time, for type schedule")
+
+
+class _Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class YoutubeOptions(_Strict):
+    visibility: Literal["private", "unlisted", "public"] | None = None
+    made_for_kids: StrictBool | None = None
+
+
+class TiktokOptions(_Strict):
+    privacy: Literal["SELF_ONLY", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "PUBLIC_TO_EVERYONE"] | None = None
+    method: Literal["UPLOAD", "DIRECT_POST"] | None = None
+
+
+class InstagramOptions(_Strict):
+    post_type: Literal["post", "story"] | None = None
+
+
+class PublishOptions(_Strict):
+    youtube: YoutubeOptions = Field(default_factory=YoutubeOptions)
+    tiktok: TiktokOptions = Field(default_factory=TiktokOptions)
+    instagram: InstagramOptions = Field(default_factory=InstagramOptions)
+
+
+class PublishRequest(BaseModel):
+    render_id: StrictStr
+    channels: list[StrictStr] = Field(min_length=1, max_length=30)
+    when: PublishWhen
+    texts: dict[str, dict[str, StrictStr]] = Field(default_factory=dict)
+    settings: PublishOptions = Field(default_factory=PublishOptions)
+
+
+class PublishRetry(BaseModel):
+    post_again: StrictBool = Field(default=False, description="Confirmed: send again although the last attempt may have posted")
+
+
+def _postiz_url() -> str:
+    try:
+        return publish.effective_url()
+    except publish.PublishError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _ready_url() -> str:
+    """The Postiz address to queue a post for, or 400 saying exactly what is missing."""
+    base, problem = publish.readiness()
+    if problem:
+        raise HTTPException(400, str(problem))
+    return base
+
+
+@app.get("/api/publish/key")
+def publish_key():
+    return publish.key_status()
+
+
+@app.put("/api/publish/key")
+def put_publish_key(body: PostizKey):
+    key = body.key.strip()
+    if not key:
+        raise HTTPException(422, "The key is empty.")
+    base = (body.base_url or "").strip() or _postiz_url()
+    if not publish.valid_address(base):
+        raise HTTPException(400, publish.message("invalid_url"))
+    try:
+        publish.save_key(key, base.rstrip("/"))
+    except Exception as e:  # no keyring backend on this system
+        raise HTTPException(503, "No secure key store is available on this computer, so the key was not saved.") from e
+    return {"stored": True}
+
+
+@app.delete("/api/publish/key", status_code=204)
+def delete_publish_key():
+    try:
+        publish.delete_key()
+    except Exception as e:
+        raise HTTPException(503, "No secure key store is available on this computer.") from e
+
+
+@app.post("/api/publish/test")
+def publish_test(request: Request, body: PostizTest):
+    _same_site_only(request)
+    return publish.test(body.base_url.strip().rstrip("/"))
+
+
+@app.get("/api/publish/channels")
+def publish_channels(request: Request):
+    _same_site_only(request)
+    try:
+        return publish.test(publish.effective_url())
+    except publish.PublishError as e:
+        return {"ok": False, "channels": [], "error": {"code": e.code, "message": str(e)}}
+
+
+def _done_render(cid: str, rid: str) -> dict:
+    r = db.one("SELECT * FROM renders WHERE id=? AND candidate_id=?", (rid, cid))
+    if not r or r["status"] != "done" or not r["path"] or not Path(r["path"]).is_file():
+        raise HTTPException(409, "Render this clip to publish it.")
+    return r
+
+
+BUSY = "This clip is already being sent to one of these accounts. Wait for it to finish."
+
+
+@app.post("/api/candidates/{cid}/publish", status_code=202)
+def publish_candidate(cid: str, request: Request, body: PublishRequest):
+    _same_site_only(request)
+    c = db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    _done_render(cid, body.render_id)
+    pub = config.get_settings()["publish"]
+    base = _ready_url()
+    scheduled = None
+    if body.when.type == "schedule":
+        try:
+            scheduled = publish.to_utc(body.when.at or "")
+        except ValueError as e:
+            raise HTTPException(400, str(e) if "minutes" in str(e) else "Pick a time at least 5 minutes from now.") from e
+    opts = config._merge(json.loads(json.dumps(pub["defaults"])), body.settings.model_dump(exclude_none=True))
+    listed = publish.test(base)
+    if not listed["ok"]:
+        raise HTTPException(502, listed["error"]["message"])
+    by_id = {ch["id"]: ch for ch in listed["channels"]}
+    chosen = []
+    for chid in dict.fromkeys(body.channels):
+        ch = by_id.get(chid)
+        if not ch or ch["disabled"] or not ch["supported"]:
+            raise HTTPException(400, "One of the selected accounts is no longer available in Postiz. Reopen Publish to refresh the list.")
+        chosen.append(ch)
+    if any(publish.PLATFORM[ch["provider"]] == "youtube" for ch in chosen):
+        n = len(body.texts.get("youtube", {}).get("title", "").strip())  # Python counts code points, like the UI counter
+        if not 2 <= n <= 100:
+            raise HTTPException(400, "The YouTube title needs 2 to 100 characters.")
+    try:
+        batch, ids = publish.create_batch(cid, body.render_id, chosen, body.texts, opts, body.when.type, scheduled, base)
+    except publish.Busy as e:
+        raise HTTPException(409, BUSY) from e
+    _enqueue_or_fail(batch, ids)
+    try:  # remembering the selection is a convenience; it must never strand the queued rows
+        config.update_settings({"publish": {"last_channels": [ch["id"] for ch in chosen]}})
+    except Exception as e:  # noqa: BLE001
+        db.log(c["project_id"], f"could not remember the selected accounts: {e}", "warn")
+    return {"publish_ids": ids}
+
+
+def _enqueue_or_fail(batch: str, ids: list[str]) -> None:
+    """Hand the batch to the publish worker. Nothing was sent yet, so if that fails the rows fail with a safe Retry."""
+    try:
+        pipeline.enqueue_publish(batch)
+    except Exception as e:
+        msg = json.dumps({"code": "server_error", "message": publish.message("server_error")})
+        for pid in ids:
+            db.execute("UPDATE publishes SET status='failed', error=?, finished_at=? WHERE id=? AND status='sending' AND phase='queued'",
+                       (msg, db.now(), pid))
+        raise HTTPException(503, "Clipper couldn't start sending. Try again.") from e
+
+
+@app.post("/api/publishes/{pub_id}/retry", status_code=202)
+def retry_publish(pub_id: str, request: Request, body: PublishRetry | None = None):
+    """Retry a failed post, or (post_again) send again a post Clipper couldn't confirm. Only one of two quick clicks
+    gets through: the row changes state atomically and the second call gets 409."""
+    _same_site_only(request)
+    post_again = bool(body and body.post_again)
+    row = db.one("SELECT * FROM publishes WHERE id=?", (pub_id,))
+    if not row:
+        raise HTTPException(404, "Publish not found")
+    if row["status"] == "unknown" and not post_again:
+        raise HTTPException(409, publish.message("unknown"))
+    if row["status"] != ("unknown" if post_again else "failed"):
+        raise HTTPException(409, "This post is already being sent or has finished." if row["status"] != "failed"
+                            else "Only a post Clipper couldn't confirm can be posted again.")
+    if not row["candidate_id"]:
+        raise HTTPException(409, "This clip was replaced by a new highlights run. Publish the new clip instead.")
+    _done_render(row["candidate_id"], row["render_id"])
+    if row["when_type"] == "schedule" and row["scheduled_at"]:
+        try:
+            publish.to_utc(row["scheduled_at"])
+        except ValueError as e:
+            raise HTTPException(409, "The scheduled time has passed. Publish the clip again with a new time.") from e
+    base = _ready_url()
+    batch = publish.requeue(pub_id, post_again=post_again, base_url=base)
+    if batch is None:
+        raise HTTPException(409, BUSY)
+    _enqueue_or_fail(batch, [pub_id])
+    return {"publish_ids": [pub_id]}
 
 
 class Cookies(BaseModel):
