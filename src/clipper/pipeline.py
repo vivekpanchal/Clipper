@@ -11,7 +11,7 @@ import traceback
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from . import asr, config, db, highlights, ingest, llm, media, render, transcript
+from . import asr, config, db, highlights, ingest, llm, media, publish, render, transcript
 
 STAGES = ["ingest", "audio", "asr", "highlights"]
 _cancel: set[str] = set()
@@ -19,6 +19,7 @@ _cancel_lock = threading.Lock()
 _jobs: dict[str, Future] = {}
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pipeline")
 _render_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="render")
+_publish_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="publish")  # one upload at a time
 
 
 class Cancelled(Exception):
@@ -203,11 +204,16 @@ def new_render(candidate_id: str, *, start_s: float | None = None, end_s: float 
     return rid
 
 
+def enqueue_publish(batch_id: str) -> None:
+    _publish_pool.submit(publish.run_batch, batch_id)
+
+
 def recover() -> None:
     """After a crash or restart nothing is running: mark interrupted work as failed so the UI shows the truth."""
     msg = json.dumps({"stage": "interrupted", "code": "interrupted", "message": "The app was closed while this was running. Press retry."})
     db.execute("UPDATE projects SET status='failed', error=? WHERE status IN ('running','queued')", (msg,))
     db.execute("UPDATE renders SET status='failed', error='Interrupted by restart' WHERE status IN ('running','queued')")
+    publish.recover()
 
 
 def delete_project(pid: str) -> None:

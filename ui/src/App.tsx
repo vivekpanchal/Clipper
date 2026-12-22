@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { api, type Candidate, type Health, type Project } from './api'
+import { api, type Candidate, type Health, type Project, type Publish } from './api'
 import CopyButton from './CopyButton'
 import Dashboard from './Dashboard'
 import { fmt, isActive, STAGE_LABEL } from './format'
+import PublishDialog from './PublishDialog'
+import { providerLabel } from './publishing'
 import SettingsDialog from './SettingsDialog'
 
 const STEPS = [
@@ -51,6 +53,9 @@ export default function App() {
   const [health, setHealth] = useState<Health | null>(null)
   const [showSettings, setShowSettings] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // Publish dialog for one clip; setupFor: the clip whose Publish opened Settings because Postiz is not set up yet.
+  const [publishFor, setPublishFor] = useState<string | null>(null)
+  const [setupFor, setSetupFor] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     setProjects(await api.projects())
@@ -99,12 +104,18 @@ export default function App() {
         {!selected || missing ? (
           <Dashboard projects={projects} health={health} onOpen={setSelected} onError={setError} onSettings={() => setShowSettings(true)} />
         ) : current ? (
-          <ProjectView key={current.id} p={current} guard={guard} onDeleted={() => setSelected(null)} />
+          <ProjectView key={current.id} p={current} guard={guard} onDeleted={() => setSelected(null)}
+            publishFor={publishFor} onPublishClose={() => setPublishFor(null)}
+            onPublish={(cid) => { if (health?.publish.ready) setPublishFor(cid); else { setSetupFor(cid); setShowSettings(true) } }} />
         ) : (
           <p className="empty">Loading…</p>
         )}
       </main>
-      {showSettings && health && <SettingsDialog health={health} onClose={() => { setShowSettings(false); loadHealth() }} />}
+      {showSettings && health && (
+        <SettingsDialog health={health} focus={setupFor ? 'publish' : undefined}
+          onPublishReady={() => setPublishFor(setupFor)}
+          onClose={() => { setShowSettings(false); setSetupFor(null); loadHealth() }} />
+      )}
     </div>
   )
 }
@@ -125,7 +136,10 @@ function Stepper({ p }: { p: Project }) {
 type View = 'list' | 'grid'
 type Sort = 'rank' | 'time'
 
-function ProjectView({ p, guard, onDeleted }: { p: Project; guard: (f: () => Promise<unknown>) => Promise<void>; onDeleted: () => void }) {
+type Guard = (f: () => Promise<unknown>) => Promise<void>
+type PublishProps = { publishFor: string | null; onPublish: (cid: string) => void; onPublishClose: () => void }
+
+function ProjectView({ p, guard, onDeleted, publishFor, onPublish, onPublishClose }: { p: Project; guard: Guard; onDeleted: () => void } & PublishProps) {
   const running = isActive(p)
   const cands = p.candidates ?? []
   const anyDone = cands.some((c) => c.latest_render?.status === 'done')
@@ -188,7 +202,8 @@ function ProjectView({ p, guard, onDeleted }: { p: Project; guard: (f: () => Pro
             <span className="count" role="status">{shown.length} of {cands.length} shown</span>
           </div>
           <div className={`cands ${view}`}>
-            {shown.map((c) => <CandidateCard key={`${c.id}:${c.start_s}:${c.end_s}:${c.title}`} c={c} view={view} guard={guard} />)}
+            {shown.map((c) => <CandidateCard key={`${c.id}:${c.start_s}:${c.end_s}:${c.title}`} c={c} view={view} guard={guard}
+              publishing={publishFor === c.id} onPublish={() => onPublish(c.id)} onPublishClose={onPublishClose} />)}
           </div>
         </>
       )}
@@ -213,7 +228,9 @@ function RubricBars({ rub }: { rub: Record<string, number> }) {
   )
 }
 
-function CandidateCard({ c, view, guard }: { c: Candidate; view: View; guard: (f: () => Promise<unknown>) => Promise<void> }) {
+type CardProps = { c: Candidate; view: View; guard: Guard; publishing: boolean; onPublish: () => void; onPublishClose: () => void }
+
+function CandidateCard({ c, view, guard, publishing, onPublish, onPublishClose }: CardProps) {
   // Local edits are reset by remounting (see the `key` passed from the parent) rather than an effect:
   // React is the "external system" owner of start_s/end_s/title here, so syncing them in should just be initial state.
   const [start, setStart] = useState(c.start_s)
@@ -224,6 +241,10 @@ function CandidateCard({ c, view, guard }: { c: Candidate; view: View; guard: (f
   const dirty = start !== c.start_s || end !== c.end_s || title !== c.title
   const r = c.latest_render
   const busy = r?.status === 'queued' || r?.status === 'running'
+  // Publishing uses the newest finished render; it is stale when the clip was trimmed after it was made.
+  const done = c.renders.find((x) => x.status === 'done') ?? null
+  const stale = !!done && (Math.abs(done.start_s - c.start_s) > 0.01 || Math.abs(done.end_s - c.end_s) > 0.01)
+  const publishBlock = !done ? 'Render this clip to publish it.' : dirty ? 'Save your edits before publishing.' : null
   const rub = c.scores.rubric
   const pct = Math.round(c.final_score * 100)
   const skipped = c.state === 'rejected'
@@ -285,15 +306,65 @@ function CandidateCard({ c, view, guard }: { c: Candidate; view: View; guard: (f
             <div className="renderrow">
               <select aria-label="Caption style" value={style} onChange={(e) => setStyle(e.target.value)}><option value="pop">Pop captions</option><option value="clean">Clean captions</option><option value="boxed">Boxed captions</option></select>
               <label className="check"><input type="checkbox" checked={captions} onChange={(e) => setCaptions(e.target.checked)} /><span>Captions</span></label>
-              <button disabled={busy || dirty} onClick={() => guard(() => api.render(c.id, style, captions))}>{r?.status === 'done' ? 'Re-render' : 'Render'}</button>
+              <button className={done ? 'ghost' : ''} disabled={busy || dirty} onClick={() => guard(() => api.render(c.id, style, captions))}>{r?.status === 'done' ? 'Re-render' : 'Render'}</button>
               {r?.status === 'done' && <a className="btn ghost" href={`/api/renders/${r.id}/file?download=true`}>Download</a>}
+              <button type="button" className={done ? '' : 'ghost'} disabled={!!publishBlock} aria-describedby={publishBlock ? `pubwhy-${c.id}` : undefined} onClick={onPublish}>Publish…</button>
               <button className="ghost" onClick={() => guard(() => api.patchCandidate(c.id, { state: skipped ? 'proposed' : 'rejected' }))}>{skipped ? 'Restore' : 'Skip'}</button>
             </div>
             {dirty && <small>Save your edits before rendering.</small>}
+            {publishBlock && <small id={`pubwhy-${c.id}`}>{publishBlock}</small>}
+            {c.publishes.length > 0 && (
+              <ul className="pubchips" aria-label="Publishing">
+                {c.publishes.map((p) => <PubChip key={p.id} p={p} onRetry={(again) => guard(() => api.retryPublish(p.id, again))} />)}
+              </ul>
+            )}
           </div>
         </div>
       </article>
+      {publishing && done && (
+        <PublishDialog c={c} render={done} stale={stale} onClose={onPublishClose} onSent={() => guard(async () => {})}
+          onRerender={() => guard(() => api.render(c.id, style, captions))} />
+      )}
     </section>
+  )
+}
+
+function PubChip({ p, onRetry }: { p: Publish; onRetry: (postAgain: boolean) => Promise<void> }) {
+  const [busy, setBusy] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+  const who = `${providerLabel(p.provider)} · ${p.channel_name}`
+  // Postiz accepting a post is not the platform publishing it, so "Sent to Postiz", never "Posted".
+  const text = p.status === 'sending' ? 'Sending…'
+    : p.status === 'scheduled' ? `Scheduled for ${p.scheduled_at ? new Date(p.scheduled_at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : ''}`
+    : p.status === 'inbox' ? 'In TikTok inbox · open the TikTok app to finish posting'
+    : p.status === 'posted' ? `Sent to Postiz${p.visibility ? ` · ${p.visibility}` : ''}`
+    : p.status === 'unknown' ? "Clipper couldn't confirm this post. Check Postiz before posting again."
+    : `Failed: ${p.error?.message ?? 'unknown reason'}`
+  const tone = p.status === 'sending' ? 'accent' : p.status === 'scheduled' ? 'muted' : p.status === 'failed' ? 'bad' : p.status === 'unknown' ? 'warn' : 'ok'
+  // A passed schedule needs a new time from the Publish dialog, not a Retry.
+  const canRetry = p.status === 'failed' && p.error?.code !== 'schedule_passed'
+  const run = async (again: boolean) => {
+    setBusy(true)
+    try { await onRetry(again) } finally { setBusy(false); setConfirming(false) }
+  }
+  return (
+    <li className={`pubchip ${tone}`} title={`${who}: ${text}`}>
+      <b className="pubwho">{who}</b>
+      <span>{text}</span>
+      {canRetry && (
+        <button type="button" className="ghost" disabled={busy} aria-label={`Retry ${who}`} onClick={() => run(false)}>{busy ? 'Retrying…' : 'Retry'}</button>
+      )}
+      {p.status === 'unknown' && !confirming && (
+        <button type="button" className="ghost" disabled={busy} onClick={() => setConfirming(true)}>Post again anyway</button>
+      )}
+      {p.status === 'unknown' && confirming && (
+        <span className="pubconfirm" role="group" aria-label={`Post again to ${who}`}>
+          <span>If Postiz already has this post, a second copy goes out.</span>
+          <button type="button" className="danger" disabled={busy} autoFocus onClick={() => run(true)}>{busy ? 'Sending…' : 'Post again'}</button>
+          <button type="button" className="ghost" disabled={busy} onClick={() => setConfirming(false)}>Cancel</button>
+        </span>
+      )}
+    </li>
   )
 }
 
