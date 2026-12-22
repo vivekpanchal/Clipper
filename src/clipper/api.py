@@ -7,15 +7,16 @@ import shutil
 import zipfile
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
-from . import config, db, ingest, llm, media, pipeline, publish, render
+from . import commentary, config, db, ingest, llm, media, pipeline, publish, render, transcript
 
 UI_DIST = config.ROOT / "ui" / "dist"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
@@ -51,6 +52,18 @@ class NewProject(BaseModel):
     attested: bool = Field(description="User confirms they own the video or have permission to use it")
 
 
+Slot = Literal["intro", "context", "verdict"]
+
+
+class CommentaryPatch(BaseModel):
+    at_s: float | None = Field(default=None, description="Second of the source where the clip pauses for the context line; null picks one")
+    lines: dict[Slot, Annotated[str, Field(max_length=commentary.MAX_TEXT)]] = Field(default_factory=dict)
+
+
+class DraftRequest(BaseModel):
+    language: Literal["en", "hi", "source"] = "en"
+
+
 class CandidatePatch(BaseModel):
     start_s: float | None = None
     end_s: float | None = None
@@ -59,13 +72,16 @@ class CandidatePatch(BaseModel):
     reels_caption: str | None = None
     hashtags: list[str] | None = None
     thumb_text: str | None = None
-    hook: str | None = None
+    hook: str | None = Field(default=None, max_length=300)
+    commentary: CommentaryPatch | None = None
     state: str | None = Field(default=None, pattern="^(proposed|accepted|rejected)$")
 
 
 class RenderRequest(BaseModel):
     style: str = Field(default="pop", pattern="^(pop|clean|boxed)$")
     captions: bool = True
+    hook: bool = True
+    voice: bool = True
 
 
 class RetryRequest(BaseModel):
@@ -84,11 +100,26 @@ def _project_or_404(pid: str) -> dict:
     return p
 
 
+def _stale(r: dict, opts: dict, c: dict) -> bool:
+    """True when the clip was trimmed, or its shown hook or commentary changed, after this render was queued."""
+    if abs(r["start_s"] - c["start_s"]) > 0.01 or abs(r["end_s"] - c["end_s"]) > 0.01:
+        return True
+    if opts.get("hook") and "hook_text" in opts and opts["hook_text"] != (c["hook"] or ""):
+        return True
+    if not opts.get("voice") or "commentary" not in opts:
+        return False
+    was, now = commentary.recorded(opts["commentary"]), commentary.recorded(c["commentary"])
+    return was != now or ("context" in now and opts["commentary"]["at_s"] != c["commentary"]["at_s"])
+
+
 def _cand_view(c: dict) -> dict:
     c = dict(c)
     c["hashtags"] = json.loads(c["hashtags"] or "[]")
     c["scores"] = json.loads(c["scores"] or "{}")
-    r = db.query("SELECT id,status,error,path,start_s,end_s,created_at FROM renders WHERE candidate_id=? ORDER BY created_at DESC, rowid DESC", (c["id"],))
+    c["commentary"] = commentary.load(c["commentary"])
+    r = db.query("SELECT id,status,error,path,start_s,end_s,options,created_at FROM renders WHERE candidate_id=? ORDER BY created_at DESC, rowid DESC", (c["id"],))
+    for x in r:
+        x["stale"] = _stale(x, json.loads(x.pop("options") or "{}"), c)
     c["renders"] = r
     c["latest_render"] = r[0] if r else None
     c["publishes"] = publish.latest_per_channel(c["id"])
@@ -585,14 +616,86 @@ def patch_candidate(cid: str, body: CandidatePatch):
     if not c:
         raise HTTPException(404, "Candidate not found")
     p = _project_or_404(c["project_id"])
-    fields = body.model_dump(exclude_none=True)
+    fields = body.model_dump(exclude_none=True, exclude={"commentary"})
     s, e = fields.get("start_s", c["start_s"]), fields.get("end_s", c["end_s"])
     if s < 0 or (p["duration_s"] and e > p["duration_s"] + 0.01) or e - s < 3 or e - s > 180:
         raise HTTPException(400, "Clip must be between 3 and 180 seconds and inside the video.")
     if "hashtags" in fields:
         fields["hashtags"] = json.dumps(fields["hashtags"], ensure_ascii=False)
     db.update("candidates", cid, **fields)
+    if body.commentary:
+        given = body.commentary
+
+        def change(x: dict) -> None:
+            if "at_s" in given.model_fields_set:
+                x["at_s"] = given.at_s
+            for slot, text in given.lines.items():
+                x["lines"][slot]["text"] = " ".join(text.split())
+
+        commentary.edit(cid, change)
     return _cand_view(db.one("SELECT * FROM candidates WHERE id=?", (cid,)))
+
+
+def _cand_or_404(cid: str) -> dict:
+    c = db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404, "Candidate not found")
+    return c
+
+
+@app.post("/api/candidates/{cid}/commentary/draft")
+def draft_commentary(cid: str, request: Request, body: DraftRequest | None = None):
+    """Lines for the user to rewrite. They are returned, not saved, so a draft never replaces what the user wrote."""
+    _same_site_only(request)
+    c = _cand_or_404(cid)
+    f = config.project_dir(c["project_id"]) / "transcript.json"
+    if not f.is_file():
+        raise HTTPException(409, "The transcript of this video is missing. Re-transcribe it first.")
+    words = transcript.words_in_range(json.loads(f.read_text(encoding="utf-8"))["words"], c["start_s"], c["end_s"])
+    try:
+        return {"lines": commentary.draft(llm.get_model(config.get_settings()), c["title"] or "", " ".join(w["w"] for w in words),
+                                          (body or DraftRequest()).language)}
+    except llm.LLMError as e:
+        raise HTTPException(502, str(e)) from e
+
+
+@app.put("/api/candidates/{cid}/voice/{slot}")
+async def put_voice(cid: str, slot: Slot, request: Request):
+    """The request body is the audio file itself, in any format ffmpeg reads."""
+    _same_site_only(request)
+    c = _cand_or_404(cid)
+    data = bytearray()
+    async for chunk in request.stream():
+        data += chunk
+        if len(data) > commentary.MAX_UPLOAD:
+            raise HTTPException(413, "That recording is too large.")
+    if not data:
+        raise HTTPException(400, "The recording is empty.")
+    try:
+        await run_in_threadpool(commentary.save_voice, c["project_id"], cid, slot, bytes(data))
+    except media.MediaError as e:
+        raise HTTPException(400, str(e)) from e
+    except KeyError as e:  # a highlights rerun replaced the clip meanwhile
+        raise HTTPException(404, "Candidate not found") from e
+    return _cand_view(_cand_or_404(cid))
+
+
+@app.delete("/api/candidates/{cid}/voice/{slot}")
+def delete_voice(cid: str, slot: Slot, request: Request):
+    _same_site_only(request)
+    c = _cand_or_404(cid)
+    commentary.remove_voice(c["project_id"], cid, slot)
+    return _cand_view(_cand_or_404(cid))
+
+
+@app.get("/api/candidates/{cid}/voice/{slot}")
+def get_voice(cid: str, slot: Slot):
+    c = _cand_or_404(cid)
+    name = commentary.load(c["commentary"])["lines"][slot]["file"]
+    f = commentary.voice_dir(c["project_id"]) / name if name else None
+    if not f or not f.is_file():
+        raise HTTPException(404, "Nothing recorded")
+    return FileResponse(f, media_type="audio/wav")
 
 
 @app.post("/api/candidates/{cid}/render", status_code=202)
@@ -601,6 +704,12 @@ def render_candidate(cid: str, body: RenderRequest | None = None):
     if not c:
         raise HTTPException(404, "Candidate not found")
     body = body or RenderRequest()
+    if config.get_settings()["clips"]["under_60"]:
+        voice = commentary.recorded(commentary.load(c["commentary"])) if body.voice else {}
+        total = c["end_s"] - c["start_s"] + sum(ln["dur"] + render.VOICE_GAP for ln in voice.values())
+        if total > config.SHORT_MAX_S:
+            raise HTTPException(400, f"This Short would be {total:.1f} seconds. Trim the clip or shorten your commentary to get under 60, "
+                                     "or turn off the 60-second limit in Settings.")
     rid = pipeline.new_render(cid, options=body.model_dump())
     return {"render_id": rid}
 

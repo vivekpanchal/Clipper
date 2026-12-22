@@ -44,6 +44,8 @@ self-hosted alternative that does the same job on your own hardware:
 | **Accurate transcription** | [faster-whisper](https://github.com/SYSTRAN/faster-whisper) `large-v3-turbo` on CUDA with word timestamps. Auto language detection, including Hindi (Devanagari captions). |
 | **Animated captions** | Word-by-word highlight captions (libass) in three styles: Pop, Boxed and Clean. |
 | **Vertical 9:16 render** | 1080x1920 with a blurred-background fill for landscape video, loudness normalised to -14 LUFS, NVENC with automatic libx264 fallback. |
+| **Your commentary** | Record an intro, a mid-clip comment and a verdict in your own voice. The clip pauses while you speak. The model can draft the lines for you to rewrite, in English, Hindi or the video's language. |
+| **On-screen hook** | An editable headline at the top of the clip for the first 3 seconds. |
 | **Clip editor** | Trim start and end, edit titles and copy, accept or skip clips, list or grid view, one-click copy of all publish text. |
 | **YouTube or local files** | Download with [yt-dlp](https://github.com/yt-dlp/yt-dlp), or point at an MP4, MOV, MKV, WebM, M4V or AVI on disk. |
 | **Export** | One ZIP with every rendered clip plus a text file of its title, descriptions and hashtags. |
@@ -112,8 +114,9 @@ Or from a terminal in this folder: `uv run clipper serve`, then open http://127.
 
 ## Use it
 Paste a YouTube link or a video file path, tick the ownership box, click **Create clips**. When it finishes,
-review the clips (List or Grid), edit start/end/title, **Render**, copy the title/description/tags, **Export ZIP**.
-Models, clip length and count are in **Settings**.
+review the clips (List or Grid), edit start/end/title and the on-screen hook, record **My commentary** if you want it, **Render**, copy the title/description/tags, **Export ZIP**.
+Models, clip length and count are in **Settings**. Clips stay under 60 seconds, commentary included, unless you turn that off there:
+YouTube [blocks a longer Short worldwide](https://support.google.com/youtube/answer/15424877) if it gets a copyright claim.
 
 Headless: `uv run clipper run <url-or-path> --i-own-this --render 3`
 

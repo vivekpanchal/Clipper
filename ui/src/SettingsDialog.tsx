@@ -623,6 +623,7 @@ export default function SettingsDialog({ health, onClose, focus, onPublishReady 
             <label>Max (s)<input type="number" max={180} value={s.clips.max_s} onChange={(e) => set('clips', { max_s: +e.target.value })} /></label>
             <label>How many<input type="number" min={1} max={20} value={s.clips.count} onChange={(e) => set('clips', { count: +e.target.value })} /></label>
           </div>
+          <label className="check"><input type="checkbox" checked={s.clips.under_60} onChange={(e) => set('clips', { under_60: e.target.checked })} /><span>Keep every clip under 60 seconds<br /><small>YouTube blocks a longer Short worldwide if it gets a copyright claim. Your commentary counts towards the length.</small></span></label>
         </fieldset>
 
         <Publishing value={s.publish} onChange={(patch) => set('publish', patch)} setup={focus === 'publish'} onConnected={publishConnected} />

@@ -376,7 +376,7 @@ def test_migration_keeps_an_existing_v1_library(data):
     conn.commit()
     conn.close()
     db.init()
-    assert db.one("PRAGMA user_version")["user_version"] == 2
+    assert db.one("PRAGMA user_version")["user_version"] == len(db.MIGRATIONS)
     assert db.one("SELECT title,status FROM projects WHERE id='p1'") == {"title": "Old", "status": "ready"}
     assert db.one("SELECT title,state FROM candidates WHERE id='c1'") == {"title": "Clip", "state": "accepted"}
     assert db.one("SELECT status FROM renders WHERE id='r1'")["status"] == "done"

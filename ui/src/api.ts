@@ -1,4 +1,10 @@
-export type Render = { id: string; status: string; error: string | null; path: string | null; start_s: number; end_s: number; created_at?: string }
+export type Render = { id: string; status: string; error: string | null; path: string | null; start_s: number; end_s: number; created_at?: string; stale: boolean }
+export type Slot = 'intro' | 'context' | 'verdict'
+/** The user's own spoken lines. `file` is set once a line is recorded; `dur` is its length in seconds. */
+export type Commentary = { at_s: number | null; lines: Record<Slot, { text: string; file: string | null; dur: number }> }
+export type CommentaryPatch = { at_s?: number | null; lines?: Partial<Record<Slot, string>> }
+export type VoiceLanguage = 'en' | 'hi' | 'source'
+export type RenderOptions = { style: string; captions: boolean; hook: boolean; voice: boolean }
 /** unknown: Clipper sent the post but couldn't confirm it; it may exist, so it is never offered as a plain Retry. */
 export type PublishStatus = 'sending' | 'scheduled' | 'posted' | 'inbox' | 'failed' | 'unknown'
 export type PublishErrorCode = 'auth' | 'no_key' | 'no_consent' | 'key_elsewhere' | 'unreachable' | 'bad_url' | 'invalid_url' | 'timeout'
@@ -12,6 +18,7 @@ export type Candidate = {
   hook: string; thumb_text: string; shorts_description: string; reels_caption: string; hashtags: string[]
   scores: { rubric?: Record<string, number> | null; note?: string | null; fallback?: boolean }
   final_score: number; rank: number; state: string; renders: Render[]; latest_render: Render | null; publishes: Publish[]
+  commentary: Commentary
 }
 export type Project = {
   id: string; title: string; url: string | null; path: string | null; status: string; stage: string; progress: number
@@ -36,7 +43,7 @@ export type PublishSettings = { mode: 'self' | 'cloud'; base_url: string; consen
 export type Settings = {
   llm: { provider: string; base_url: string; model: string; num_ctx: number; timeout_s: number; consented: string[] }
   asr: { model: string; device: string; compute_type: string; language: string | null }
-  clips: { min_s: number; target_s: number; max_s: number; count: number }
+  clips: { min_s: number; target_s: number; max_s: number; count: number; under_60: boolean }
   render: { encoder: string; cq: number; preset: string }
   publish: PublishSettings
 }
@@ -74,8 +81,13 @@ export const api = {
   retry: (id: string, from_stage?: string) => req(`/api/projects/${id}/retry`, { method: 'POST', ...body({ from_stage: from_stage ?? null }) }),
   cancel: (id: string) => req(`/api/projects/${id}/cancel`, { method: 'POST' }),
   remove: (id: string) => req<void>(`/api/projects/${id}`, { method: 'DELETE' }),
-  patchCandidate: (id: string, p: Partial<Candidate>) => req<Candidate>(`/api/candidates/${id}`, { method: 'PATCH', ...body(p) }),
-  render: (id: string, style: string, captions: boolean) => req<{ render_id: string }>(`/api/candidates/${id}/render`, { method: 'POST', ...body({ style, captions }) }),
+  patchCandidate: (id: string, p: Partial<Omit<Candidate, 'commentary'>> & { commentary?: CommentaryPatch }) => req<Candidate>(`/api/candidates/${id}`, { method: 'PATCH', ...body(p) }),
+  render: (id: string, o: RenderOptions) => req<{ render_id: string }>(`/api/candidates/${id}/render`, { method: 'POST', ...body(o) }),
+  draftCommentary: (id: string, language: VoiceLanguage) =>
+    req<{ lines: Record<Slot, string> }>(`/api/candidates/${id}/commentary/draft`, { method: 'POST', ...body({ language }) }),
+  saveVoice: (id: string, slot: Slot, audio: Blob) =>
+    req<Candidate>(`/api/candidates/${id}/voice/${slot}`, { method: 'PUT', body: audio, headers: { 'Content-Type': audio.type || 'application/octet-stream' } }),
+  removeVoice: (id: string, slot: Slot) => req<Candidate>(`/api/candidates/${id}/voice/${slot}`, { method: 'DELETE' }),
   presets: () => req<Preset[]>('/api/llm/presets'),
   llmKeys: () => req<Record<string, boolean>>('/api/llm/keys'),
   saveKey: (provider: string, key: string) => req<{ stored: boolean }>(`/api/llm/keys/${provider}`, { method: 'PUT', ...body({ key }) }),
